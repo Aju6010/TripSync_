@@ -1,5 +1,5 @@
 from sqlalchemy.orm import Session
-from .models import (User, TravelGroup, GroupMember, Trip, TripMember, ItineraryItem,
+from .models import (DELETED_ROLE, User, TravelGroup, GroupMember, Trip, TripMember, ItineraryItem,
                      Poll, Expense, Destination, Review, Partner, Property, Offer,
                      Notification)
 from .security import hash_password
@@ -30,7 +30,7 @@ def seed(db: Session, auth_db: Session):
                         email_verified=True, preferences=account["preferences"])
             db.add(user)
         demo_users[account["email"]] = user
-        if auth_db.get(AuthUser, account["email"]) is None:
+        if user.role != DELETED_ROLE and auth_db.get(AuthUser, account["email"]) is None:
             auth_db.add(AuthUser(email=account["email"], password_hash=hash_password(account["password"])))
     db.flush(); auth_db.commit()
 
@@ -40,6 +40,8 @@ def seed(db: Session, auth_db: Session):
                      "kabir@example.com": "kabir@tripsync.demo"}
     for member_model in (GroupMember, TripMember):
         for old_email, new_email in sample_emails.items():
+            if demo_users[new_email].role == DELETED_ROLE:
+                continue
             for member in db.query(member_model).filter_by(email=old_email).all():
                 member.email = new_email
                 member.user_id = demo_users[new_email].id
@@ -79,8 +81,8 @@ def seed(db: Session, auth_db: Session):
                 Poll(trip_id=trip.id,question="Which afternoon should we keep free?",choices=["Saturday", "Sunday"],deadline="2027-01-10",created_by=traveller.id,votes={}),
                 Expense(trip_id=trip.id,title="Shared cab deposit",category="Transport",amount=2400,currency="INR",payer_id=traveller.id,participants=[traveller.id],shares={str(traveller.id):2400}),
                 Review(destination_id=destinations[0].id,user_id=traveller.id,author=traveller.name,rating=5,title="Take the early trail",body="The first light over the tea slopes was worth the early start. Roads get busy after breakfast.",dimensions={"cleanliness":4,"accessibility":3,"value":5,"safety":5,"crowds":4},verified_visit=True,status="approved"),
-                Notification(user_id=traveller.id,kind="trip",title="Rohan is interested",body="Rohan Mehta is in for the Munnar weekend.",link="/trips"),
-                Notification(user_id=traveller.id,kind="group",title="A new group invite is waiting",body="Kabir Shah was invited to The Weekend Collective.",link="/groups")])
+                 Notification(user_id=traveller.id,kind="trip",title="Rohan is interested",body="Rohan Mehta is in for the Munnar weekend.",link=f"/trips/{trip.id}/participants"),
+                 Notification(user_id=traveller.id,kind="group",title="A new group invite is waiting",body="Kabir Shah was invited to The Weekend Collective.",link=f"/groups/{group.id}")])
     partner = Partner(user_id=partner_user.id,business_name="Cloudline Stays",representative="Arjun Nair",phone="+91 98765 43210",address="Mattupetty Road, Munnar",business_type="Homestay",status="approved")
     db.add(partner); db.flush()
     property1 = Property(partner_id=partner.id,name="Cloudline Tea Estate Villa",destination="Munnar",state="Kerala",property_type="Villa",description="A quiet, independently managed hillside villa beside a small tea estate. Contact the host for current availability and a written quote.",amenities=["Wi-Fi","Kitchen","Parking","Mountain view","Private pool"],capacity=8,rooms=3,price_from=7200,private_pool=True,booking_url="https://example.com/cloudline-stays",phone=partner.phone,whatsapp="+919876543210",status="approved",verified=True,image="https://images.unsplash.com/photo-1613490493576-7fde63acd811?auto=format&fit=crop&w=1100&q=85")

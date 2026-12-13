@@ -1,8 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { bffClient } from '../api/bffClient';
-import { ScreenHeading, ScreenScroll, uiStyles, useWorkspaceLayout } from '../ui/layout';
-import { Action } from './TripWorkspace';
 
 interface ObsSummary {
   requests: { total: number; errors_5xx: number; p95_ms: number };
@@ -14,8 +12,6 @@ interface ObsSummary {
 
 export function ObservabilityScreen() {
   const [data, setData] = useState<ObsSummary | null>(null);
-  const { roomyCards } = useWorkspaceLayout();
-  const cardStyle = [uiStyles.card, roomyCards ? uiStyles.halfCard : uiStyles.fullCard];
 
   async function load() {
     try {
@@ -30,40 +26,60 @@ export function ObservabilityScreen() {
   }, []);
 
   return (
-    <ScreenScroll>
-      <ScreenHeading kicker="Platform operations" title="System Observability" action={<Action label="Refresh" onPress={load} />} />
+    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      <View style={styles.row}>
+        <View>
+          <Text style={styles.kicker}>SRE & POLYGLOT TELEMETRY</Text>
+          <Text style={styles.heading}>System Observability</Text>
+        </View>
+        <TouchableOpacity style={styles.btn} onPress={load}>
+          <Text style={styles.btnText}>Refresh</Text>
+        </TouchableOpacity>
+      </View>
 
       {data && (
-        <View style={uiStyles.cards}>
-          <View style={cardStyle}>
-            <Text style={uiStyles.primaryText}>BFF Requests & Latency</Text>
-            <Text style={uiStyles.secondaryText}>
+        <>
+          <View style={styles.card}>
+            <Text style={styles.title}>BFF Requests & Latency</Text>
+            <Text style={styles.sub}>
               Total: {data.requests.total} · 5xx: {data.requests.errors_5xx} · p95: {data.requests.p95_ms} ms
             </Text>
           </View>
-          <View style={cardStyle}>
-            <Text style={uiStyles.primaryText}>Cache ({data.cache.backend})</Text>
-            <Text style={uiStyles.secondaryText}>
+          <View style={styles.card}>
+            <Text style={styles.title}>Cache ({data.cache.backend})</Text>
+            <Text style={styles.sub}>
               Hit Rate: {data.cache.hit_rate_pct}% ({data.cache.hits} hits / {data.cache.misses} misses)
             </Text>
           </View>
-          <View style={cardStyle}>
-            <Text style={uiStyles.primaryText}>Polyglot NoSQL ({data.nosql.backend})</Text>
-            <Text style={uiStyles.secondaryText}>Stored Documents: {data.nosql.total_documents}</Text>
+          <View style={styles.card}>
+            <Text style={styles.title}>Polyglot NoSQL ({data.nosql.backend})</Text>
+            <Text style={styles.sub}>Stored Documents: {data.nosql.total_documents}</Text>
           </View>
-          <View style={cardStyle}>
-            <Text style={uiStyles.primaryText}>CDC Event Stream ({data.events.backend})</Text>
-            <Text style={uiStyles.secondaryText}>Published Events: {data.events.published_total}</Text>
+          <View style={styles.card}>
+            <Text style={styles.title}>CDC Event Stream ({data.events.backend})</Text>
+            <Text style={styles.sub}>Published Events: {data.events.published_total}</Text>
           </View>
           {data.alerts.map((a) => (
-            <View key={a.id} style={cardStyle}>
-              <Text style={uiStyles.primaryText}>{a.id} ({a.severity})</Text>
-              <Text style={uiStyles.secondaryText}>{a.message}</Text>
+            <View key={a.id} style={styles.card}>
+              <Text style={styles.title}>{a.id} ({a.severity})</Text>
+              <Text style={styles.sub}>{a.message}</Text>
             </View>
           ))}
-        </View>
+        </>
       )}
-    </ScreenScroll>
+    </ScrollView>
   );
 }
 
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f7f7f4' },
+  content: { padding: 16, gap: 10 },
+  row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  kicker: { fontSize: 10, fontWeight: '700', letterSpacing: 1.4, color: '#36745e' },
+  heading: { fontSize: 22, fontWeight: '800', color: '#1d282a', marginTop: 4 },
+  btn: { backgroundColor: '#eaf1eb', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 },
+  btnText: { color: '#295b4b', fontWeight: '700', fontSize: 12 },
+  card: { backgroundColor: '#fff', borderRadius: 12, padding: 14, borderWidth: 1, borderColor: '#e8eae5', gap: 4 },
+  title: { fontSize: 15, fontWeight: '700', color: '#1d282a' },
+  sub: { fontSize: 13, color: '#647071' },
+});

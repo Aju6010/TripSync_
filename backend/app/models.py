@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
-from sqlalchemy import (Boolean, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, Numeric,
+from sqlalchemy import (Boolean, DateTime, Float, ForeignKey, Integer, LargeBinary, Numeric,
                         String, Text, UniqueConstraint, JSON)
 from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base
+
+DELETED_ROLE = "deleted"
 
 
 def utcnow():
@@ -21,6 +23,14 @@ class User(Base):
     email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     preferences: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AccountCleanup(Base):
+    __tablename__ = "account_cleanup"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True)
+    storage_keys: Mapped[list] = mapped_column(JSON, default=list)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
 class UserSession(Base):
@@ -64,6 +74,17 @@ class GroupMember(Base):
     status: Mapped[str] = mapped_column(String(24), default="pending")
     invite_token: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     invite_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class GroupChatMessage(Base):
+    __tablename__ = "group_chat_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("travel_groups.id", ondelete="CASCADE"), index=True)
+    author_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    author_name: Mapped[str] = mapped_column(String(100))
+    body: Mapped[str] = mapped_column(Text, default="")
+    plan: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -368,7 +389,6 @@ class Conversation(Base):
 class OutboxEvent(Base):
     """Transactional outbox table for Change Data Capture (CDC) & event streaming."""
     __tablename__ = "outbox_events"
-    __table_args__ = (Index("ix_outbox_events_status_id", "status", "id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     event_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     topic: Mapped[str] = mapped_column(String(80), index=True)

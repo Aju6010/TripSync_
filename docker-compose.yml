@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:16
+    command: ["postgres", "-c", "wal_level=logical"]
     environment:
       POSTGRES_DB: tripsync
       POSTGRES_USER: tripsync
@@ -27,45 +28,43 @@ services:
     ports: ["127.0.0.1:6379:6379"]
     volumes: ["redis-data:/data"]
 
-  kafka:
-    image: apache/kafka:4.3.2
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.7.1
     profiles: ["enterprise"]
-    ports: ["127.0.0.1:9092:9092"]
-    volumes: ["kafka-data:/var/lib/kafka/data"]
     environment:
-      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
-      KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.7.1
+    profiles: ["enterprise"]
+    depends_on: [zookeeper]
+    ports: ["127.0.0.1:9092:9092"]
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-    healthcheck:
-      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
-      interval: 10s
-      timeout: 8s
-      retries: 12
 
-  kafka-topics:
-    image: apache/kafka:4.3.2
+  debezium:
+    image: debezium/connect:2.7
     profiles: ["enterprise"]
-    depends_on:
-      kafka:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        for topic in trip-events review-events property-events ai-agent-events; do
-          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$topic" --partitions 3 --replication-factor 1
-        done
+    depends_on: [kafka, postgres]
+    ports: ["127.0.0.1:8083:8083"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: tripsync-connect
+      CONFIG_STORAGE_TOPIC: tripsync-connect-configs
+      OFFSET_STORAGE_TOPIC: tripsync-connect-offsets
+      STATUS_STORAGE_TOPIC: tripsync-connect-status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
 
   api:
     build: .
@@ -78,8 +77,6 @@ services:
       REDIS_URL: redis://redis:6379/0
       MONGODB_URL: ${COMPOSE_MONGODB_URL:-}
       KAFKA_BOOTSTRAP_SERVERS: ${COMPOSE_KAFKA_BOOTSTRAP_SERVERS:-}
-      PLACE_MODEL_ENABLED: ${PLACE_MODEL_ENABLED:-true}
-      PLACE_MODEL_DIR: /srv/place-model
       CLAMD_HOST: ${CLAMD_HOST:-}
       CLAMD_PORT: ${CLAMD_PORT:-3310}
       EXPO_PUSH_ENABLED: ${EXPO_PUSH_ENABLED:-false}
@@ -87,7 +84,7 @@ services:
       DOCUMENT_ENCRYPTION_KEYS: ${DOCUMENT_ENCRYPTION_KEYS:-}
       DOCUMENT_ENCRYPTION_KEY: ${DOCUMENT_ENCRYPTION_KEY:-}
     ports: ["127.0.0.1:8000:8000"]
-    volumes: ["api-data:/srv/backend/data", "./backend/data/place-model:/srv/place-model:ro"]
+    volumes: ["api-data:/srv/backend/data"]
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     healthcheck:
@@ -127,6 +124,5 @@ volumes:
   pg-data:
   mongo-data:
   redis-data:
-  kafka-data:
   grafana-data:
   clamav-db:

@@ -212,23 +212,21 @@ def create_graphql_router(
         if not enable_explorer:
             raise HTTPException(404, "Not found.")
         return HTMLResponse(
-            """<!doctype html><html lang="en"><head><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#f09781"><title>TripSync GraphQL BFF</title>
-<link rel="stylesheet" href="/assets/styles.css?v=20261212-6">
-<script src="/assets/graphql-explorer.js" defer></script></head>
-<body><main class="page utility-shell"><a class="link-button utility-back" href="/">&#8592; Back to TripSync</a>
-<header class="page-head"><div class="page-head-copy"><div class="eyebrow">Developer tools</div>
-<h1>TripSync GraphQL BFF Explorer</h1>
-<p class="page-subtitle">Try a query against the TripSync API.</p></div></header>
-<section class="card card-pad"><label class="label" for="q">GraphQL query</label>
-<textarea id="q" class="explorer-query" spellcheck="false">query {
+            """<!doctype html><html><head><title>TripSync GraphQL BFF</title>
+<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;background:#f7f7f4;color:#1d282a}
+textarea{width:100%;height:190px;font-family:monospace;padding:10px;border-radius:8px;border:1px solid #d7dcd7}
+pre{background:#1d282a;color:#eaf1eb;padding:14px;border-radius:8px;overflow:auto;min-height:140px}
+button{background:#295b4b;color:#fff;border:0;padding:10px 18px;border-radius:8px;cursor:pointer;font-weight:600}</style></head>
+<body><h1>TripSync GraphQL BFF Explorer</h1>
+<p>Supports queries, variables, aliases, mutations, and AI Place Recommendation Agents.</p>
+<textarea id="q">query {
   destinations(category: "Hill station") { slug name state best_season }
-  systemHealth { status }
-}</textarea>
-<button class="button" id="run-query">Run Query</button>
-<pre class="explorer-output" id="out">Click "Run Query" to execute against /graphql</pre>
-</section></main></body></html>"""
+  systemHealth { cache_backend nosql_backend event_backend requests_total }
+}</textarea><br><br>
+<button id="run-query">Run Query</button>
+<pre id="out">Click "Run Query" to execute against /graphql</pre>
+<script src="/assets/graphql-explorer.js" defer></script>
+</body></html>"""
         )
 
     @gql_router.post("/graphql")
@@ -334,7 +332,7 @@ def create_graphql_router(
                             rank_properties_fn=rank_properties_fn,
                             budget_calc_fn=budget_calc_fn,
                         )
-                        event_streamer.publish_local(db)
+                        event_streamer.flush_outbox(db)
                         data[alias] = _project(res, children)
                     elif field == "systemHealth":
                         if not user or user.role != "admin":
@@ -385,7 +383,7 @@ def create_graphql_router(
                             payload={"name": trip.name, "via": "graphql"},
                         )
                         db.commit()
-                        event_streamer.publish_local(db)
+                        event_streamer.flush_outbox(db)
                         data[alias] = _project(plain_fn(trip), children)
                     else:
                         errors.append({"message": f"Unknown mutation field: {field}"})

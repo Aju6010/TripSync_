@@ -1,17 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { bffClient } from '../api/bffClient';
-import { palette, uiStyles } from '../ui/layout';
 
 export function Action({ label, onPress, disabled = false }: { label: string; onPress: () => void; disabled?: boolean }) {
-  return <Pressable accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
-    style={({ pressed }) => [uiStyles.action, styles.button, (disabled || pressed) && styles.dimmed]}>
-    <Text style={uiStyles.actionText}>{label}</Text>
-  </Pressable>;
+  return <Pressable accessibilityRole="button" disabled={disabled} onPress={onPress} style={[styles.button, disabled && styles.disabled]}><Text style={styles.action}>{label}</Text></Pressable>;
 }
 
 export function Field({ label, value, set, secure = false }: { label: string; value: string; set: (s: string) => void; secure?: boolean }) {
-  return <View style={styles.field}><Text style={uiStyles.secondaryText}>{label}</Text><TextInput accessibilityLabel={label} style={uiStyles.input} value={value} secureTextEntry={secure} onChangeText={set} /></View>;
+  return <View><Text>{label}</Text><TextInput accessibilityLabel={label} style={styles.input} value={value} secureTextEntry={secure} onChangeText={set} /></View>;
 }
 
 interface TripDetail {
@@ -137,10 +133,11 @@ export function TripWorkspace({ tripId, userId }: { tripId: number; userId: numb
 
 const styles = StyleSheet.create({
   stack: { gap: 10, paddingVertical: 12 },
-  title: { fontSize: 18, fontWeight: '800', color: palette.ink },
-  box: { padding: 10, backgroundColor: palette.paper, borderColor: palette.border, borderWidth: 1, borderRadius: 8, gap: 6 },
+  title: { fontSize: 18, fontWeight: '700' },
+  box: { padding: 10, backgroundColor: '#f7f7f4', borderRadius: 8, gap: 6 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  field: { gap: 4 },
-  button: { alignSelf: 'flex-start' },
-  dimmed: { opacity: 0.65 },
+  input: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#cfd8d1', padding: 8, borderRadius: 8 },
+  button: { alignSelf: 'flex-start', padding: 8, backgroundColor: '#eaf1eb', borderRadius: 8 },
+  action: { color: '#295b4b', fontWeight: '700' },
+  disabled: { opacity: 0.5 },
 });

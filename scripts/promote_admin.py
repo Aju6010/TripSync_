@@ -30,8 +30,8 @@ def main() -> None:
         user = profile.query(User).filter_by(email=email).with_for_update().one_or_none()
         if user is None or auth.get(AuthUser, email) is None:
             parser.exit(1, "The account must exist in both the profile and credential databases.\n")
-        if user.role == "suspended":
-            parser.exit(1, "The account is suspended; investigate before changing its role.\n")
+        if user.role in ("suspended", "deleted"):
+            parser.exit(1, "This account is not eligible for promotion.\n")
         if user.role == "admin":
             print(f"Account #{user.id} is already an administrator.")
             return

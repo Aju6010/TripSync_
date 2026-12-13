@@ -5,11 +5,8 @@ import json
 import os
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from typing import Any, Callable
-
-from redis import Redis, RedisError
 
 
 class MemoryTTLCache:
@@ -73,7 +70,7 @@ class CacheManager:
     def __init__(self, redis_url: str | None = None) -> None:
         self._redis_url = (redis_url if redis_url is not None else os.getenv("REDIS_URL", "")).strip()
         self._redis_client = None
-        self._redis_retry_at = 0.0
+        self._redis_checked = False
         self._memory = MemoryTTLCache()
         self._lock = threading.RLock()
         self._namespace_versions: dict[str, int] = {}
@@ -84,75 +81,53 @@ class CacheManager:
         self._miss_ms_total = 0.0
 
     def _get_redis(self):
-        with self._lock:
-            if self._redis_client is not None or not self._redis_url or time.monotonic() < self._redis_retry_at:
-                return self._redis_client
-            try:
-                client = Redis.from_url(self._redis_url, socket_connect_timeout=0.4, socket_timeout=0.4,
-                                        decode_responses=True, max_connections=32)
-                client.ping()
-                self._redis_client = client
-            except (OSError, ValueError, RedisError):
-                self._redis_retry_at = time.monotonic() + 3
+        if self._redis_checked:
             return self._redis_client
+        self._redis_checked = True
+        if not self._redis_url:
+            return None
+        try:
+            import redis  # type: ignore
 
-    def _redis_failed(self, client) -> None:
-        with self._lock:
-            if self._redis_client is client:
-                self._redis_client = None
-                self._redis_retry_at = time.monotonic() + 3
+            client = redis.Redis.from_url(self._redis_url, socket_connect_timeout=0.4, socket_timeout=0.4, decode_responses=True)
+            client.ping()
+            self._redis_client = client
+        except Exception:
+            self._redis_client = None
+        return self._redis_client
 
     @property
     def backend_name(self) -> str:
         return "redis" if self._get_redis() is not None else "memory-ttl"
 
-    @staticmethod
-    def _generation_key(namespace: str) -> str:
-        return f"tripsync:cache-generation:{namespace}"
-
-    def _cache_address(self, namespace: str, key: str):
-        client = self._get_redis()
-        if client is not None:
-            try:
-                generation_key = self._generation_key(namespace)
-                generation = client.get(generation_key)
-                if generation is None:
-                    candidate = uuid.uuid4().hex
-                    generation = candidate if client.set(generation_key, candidate, nx=True) else client.get(generation_key)
-                if generation is not None:
-                    return client, f"tripsync:{namespace}:v{generation}:{key}"
-            except (OSError, RedisError):
-                self._redis_failed(client)
+    def _versioned_key(self, namespace: str, key: str) -> str:
         with self._lock:
             version = self._namespace_versions.get(namespace, 1)
-        return None, f"tripsync:{namespace}:v{version}:{key}"
+        return f"tripsync:{namespace}:v{version}:{key}"
 
-    def _read(self, client, full_key: str) -> Any | None:
+    def get(self, namespace: str, key: str) -> Any | None:
+        full_key = self._versioned_key(namespace, key)
+        client = self._get_redis()
         if client is not None:
             try:
                 raw = client.get(full_key)
                 return json.loads(raw) if raw is not None else None
-            except (OSError, ValueError, RedisError):
-                self._redis_failed(client)
-                return None
+            except Exception:
+                self._redis_client = None
         raw = self._memory.get(full_key)
         return json.loads(raw) if raw is not None else None
 
-    def get(self, namespace: str, key: str) -> Any | None:
-        return self._read(*self._cache_address(namespace, key))
-
     def set(self, namespace: str, key: str, value: Any, ttl_seconds: int = 120) -> None:
-        self._write(*self._cache_address(namespace, key), value, ttl_seconds)
-
-    def _write(self, client, full_key: str, value: Any, ttl_seconds: int) -> None:
+        full_key = self._versioned_key(namespace, key)
         encoded = json.dumps(value, default=str)
+        client = self._get_redis()
         if client is not None:
             try:
                 client.setex(full_key, max(1, ttl_seconds), encoded)
-            except (OSError, RedisError):
-                self._redis_failed(client)
-        else:
-            self._memory.set(full_key, encoded, ttl_seconds)
+                return
+            except Exception:
+                self._redis_client = None
+        self._memory.set(full_key, encoded, ttl_seconds)
 
     def get_or_set(
         self,
@@ -162,8 +137,7 @@ class CacheManager:
         loader: Callable[[], Any],
     ) -> tuple[Any, dict[str, Any]]:
         started = time.perf_counter()
-        address = self._cache_address(namespace, key)
-        cached = self._read(*address)
+        cached = self.get(namespace, key)
         if cached is not None:
             elapsed_ms = (time.perf_counter() - started) * 1000
             with self._lock:
@@ -172,8 +146,7 @@ class CacheManager:
             return cached, {"hit": True, "backend": self.backend_name, "latency_ms": round(elapsed_ms, 3)}
 
         value = loader()
-        # An invalidation during the loader leaves this fill in the old generation.
-        self._write(*address, value, ttl_seconds)
+        self.set(namespace, key, value, ttl_seconds)
         elapsed_ms = (time.perf_counter() - started) * 1000
         with self._lock:
             self.misses += 1
@@ -185,12 +158,6 @@ class CacheManager:
             self._namespace_versions[namespace] = self._namespace_versions.get(namespace, 1) + 1
             self.invalidations += 1
         self._memory.delete_prefix(f"tripsync:{namespace}:")
-        client = self._get_redis()
-        if client is not None:
-            try:
-                client.set(self._generation_key(namespace), uuid.uuid4().hex)
-            except (OSError, RedisError):
-                self._redis_failed(client)
 
     def reset(self) -> None:
         with self._lock:

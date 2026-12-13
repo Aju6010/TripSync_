@@ -10,13 +10,12 @@ import math
 import os
 import re
 import time
-import threading
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from contextlib import asynccontextmanager, suppress
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlparse
 
 from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException, Request,
@@ -43,8 +42,8 @@ PRODUCTION = APP_ENV == "production"
 from .db import Base, SessionLocal, engine, get_db, run_additive_migrations
 from .auth_db import (AuthBase, AuthSessionLocal, AuthUser, auth_engine, get_auth_db,
                       migrate_legacy_password_hashes)
-from .models import (Activity, Attraction, AuthToken, Conversation, Destination, Document, Expense,
-                     GroupMember, ItineraryItem, Notification, Offer, Partner, PushDevice, Reminder,
+from .models import (DELETED_ROLE, AccountCleanup, Activity, Attraction, AuthToken, Conversation, Destination, Document, Expense,
+                     GroupChatMessage, GroupMember, ItineraryItem, Notification, Offer, Partner, PushDevice, Reminder,
                      Poll, Property, Report, Review, Settlement, TravelGroup, Trip,
                      TripMember, User, UserSession, participating, utcnow)
 from .security import (DEMO_DOMAIN, SESSION_SECONDS, bearer_value, current_user, hash_password,
@@ -62,6 +61,7 @@ from .graphql_api import create_graphql_router
 from .document_security import scan_document
 from .document_storage import document_storage
 from .reminders import deliver_due, dispatch_push, push_enabled
+from .account_deletion import DELETED_NAME, TOMBSTONE_DOMAIN, finish_account_cleanup, stage_account_deletion
 
 
 DOCUMENT_ENCRYPTION_PREFIX=b"TRIPSYNC-ENC-1:"
@@ -159,23 +159,30 @@ if os.getenv("LOG_FORMAT", "json").lower() == "json":
     _handler.setFormatter(StructuredLogFormatter())
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), handlers=[_handler], force=True)
 log = logging.getLogger("tripsync")
-if os.getenv("TRIPSYNC_INIT_SCHEMA", "true").lower() == "true":
-    Base.metadata.create_all(bind=engine)
-    AuthBase.metadata.create_all(bind=auth_engine)
-    run_additive_migrations()
-    with SessionLocal() as startup_db, AuthSessionLocal() as startup_auth_db:
-        migrate_legacy_password_hashes(engine, startup_auth_db)
-        encrypt_legacy_documents(startup_db)
-        if not PRODUCTION:
-            seed(startup_db, startup_auth_db)
-        if not event_streamer.distributed:
-            event_streamer.publish_local(startup_db)
-    seed_place_knowledge(nosql_store)
+Base.metadata.create_all(bind=engine)
+AuthBase.metadata.create_all(bind=auth_engine)
+run_additive_migrations()
+with SessionLocal() as startup_db, AuthSessionLocal() as startup_auth_db:
+    migrate_legacy_password_hashes(engine, startup_auth_db)
+    encrypt_legacy_documents(startup_db)
+    if not PRODUCTION:
+        seed(startup_db, startup_auth_db)
+seed_place_knowledge(nosql_store)
 
 def reminder_tick() -> None:
     with SessionLocal() as db:
         deliver_due(db)
         dispatch_push(db)
+
+
+def retry_account_cleanup() -> None:
+    with SessionLocal() as db:
+        pending = [uid for (uid,) in db.query(AccountCleanup.user_id).filter(
+            AccountCleanup.next_attempt_at <= utcnow(),
+        ).order_by(AccountCleanup.next_attempt_at).limit(5)]
+    for user_id in pending:
+        with SessionLocal() as db, AuthSessionLocal() as auth_db:
+            finish_account_cleanup(db, auth_db, user_id, document_storage, nosql_store)
 
 
 async def reminder_loop() -> None:
@@ -185,34 +192,21 @@ async def reminder_loop() -> None:
             await run_in_threadpool(reminder_tick)
         except Exception:
             log.exception("Background reminder cycle failed")
+        try:
+            await run_in_threadpool(retry_account_cleanup)
+        except Exception as exc:
+            log.warning("Could not run account cleanup error_type=%s", type(exc).__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    reminder = (asyncio.create_task(reminder_loop())
-                if os.getenv("TRIPSYNC_RUN_REMINDERS", "true").lower() == "true" else None)
-    stop = threading.Event()
-    consumer = (asyncio.create_task(asyncio.to_thread(consume_events, stop))
-                if event_streamer.distributed else None)
+    worker = asyncio.create_task(reminder_loop())
     try:
         yield
     finally:
-        if reminder:
-            reminder.cancel()
-            with suppress(asyncio.CancelledError):
-                await reminder
-        stop.set()
-        if consumer:
-            await consumer
-
-
-def consume_events(stop: threading.Event) -> None:
-    while not stop.is_set():
-        try:
-            event_streamer.consume_live(stop)
-        except Exception as exc:
-            log.error("Kafka live consumer interrupted error_type=%s", type(exc).__name__)
-            stop.wait(3)
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
 
 
 app = FastAPI(title="TripSync API", version="1.1.0", description="Collaborative group travel planning BFF.",
@@ -516,9 +510,6 @@ def metrics(db: Session = Depends(get_db), authorization: str = Header(default="
         f"# TYPE tripsync_cache_hits_total counter\ntripsync_cache_hits_total {c_stats['hits']}\n"
         f"# TYPE tripsync_cache_misses_total counter\ntripsync_cache_misses_total {c_stats['misses']}\n"
         f"# TYPE tripsync_cdc_events_published_total counter\ntripsync_cdc_events_published_total {e_stats['published_total']}\n"
-        f"# TYPE tripsync_outbox_pending gauge\ntripsync_outbox_pending {e_stats['pending_outbox']}\n"
-        f"# TYPE tripsync_outbox_oldest_pending_seconds gauge\ntripsync_outbox_oldest_pending_seconds {e_stats['oldest_pending_seconds']}\n"
-        f"# TYPE tripsync_event_consumer_ready gauge\ntripsync_event_consumer_ready {int(e_stats['live_consumer_ready'])}\n"
         f"# TYPE tripsync_ai_agent_runs_total counter\ntripsync_ai_agent_runs_total {o_stats['ai_agents']['runs_total']}\n"
         f"# TYPE tripsync_fx_lookup_failures_total counter\ntripsync_fx_lookup_failures_total {observability_store.fx_failures_total}\n"
         f"# TYPE tripsync_active_alerts gauge\ntripsync_active_alerts {firing_alerts}\n"
@@ -562,9 +553,11 @@ def register(payload: RegisterData, request: Request, db: Session = Depends(get_
     email = payload.email.strip().lower()
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
         raise HTTPException(422, "Enter a valid email address.")
-    if PRODUCTION and email.endswith(DEMO_DOMAIN):
+    if email.endswith(TOMBSTONE_DOMAIN) or (PRODUCTION and email.endswith(DEMO_DOMAIN)):
         raise HTTPException(422, "Enter a non-demo email address.")
-    if db.query(User).filter(func.lower(User.email) == email).first() or auth_db.get(AuthUser, email):
+    if (db.query(User).filter(func.lower(User.email) == email).first()
+            or db.query(AccountCleanup.user_id).filter_by(email=email).first()
+            or auth_db.get(AuthUser, email)):
         raise HTTPException(409, "An account already exists for this email.")
     user = User(email=email, name=payload.name.strip(), role="traveller", email_verified=False, preferences={})
     db.add(user); db.flush()
@@ -595,7 +588,7 @@ def login(payload: Credentials, request: Request, db: Session = Depends(get_db),
     email = payload.email.strip().lower()
     user = db.query(User).filter(func.lower(User.email) == email).first()
     credential = auth_db.get(AuthUser, email)
-    if (not user or not credential or (PRODUCTION and email.endswith(DEMO_DOMAIN))
+    if (not user or user.role == DELETED_ROLE or not credential or (PRODUCTION and email.endswith(DEMO_DOMAIN))
             or not verify_password(payload.password, credential.password_hash)):
         raise HTTPException(401, "Email or password is incorrect.")
     if user.role == "suspended": raise HTTPException(403, "This account is suspended. Contact TripSync support.")
@@ -643,6 +636,31 @@ def me(user: User = Depends(current_user)):
     return user_data(user)
 
 
+class AccountDeletionConfirmation(BaseModel):
+    password: str = Field(min_length=1, max_length=128, repr=False)
+    confirmation: Literal["DELETE"]
+
+
+@app.post("/api/v1/auth/delete-account")
+def delete_account(
+    payload: AccountDeletionConfirmation, request: Request, response: Response,
+    user: User = Depends(current_user), db: Session = Depends(get_db),
+    auth_db: Session = Depends(get_auth_db),
+):
+    auth_throttle(request)
+    credential = auth_db.get(AuthUser, user.email)
+    if not credential or not verify_password(payload.password, credential.password_hash):
+        raise HTTPException(403, "The current password is incorrect. Nothing was deleted.")
+    is_seeded_demo = any(account["email"] == user.email for account in DEMO_ACCOUNTS)
+    user_id = stage_account_deletion(db, user, preserve_demo_address=is_seeded_demo)
+    for namespace in ("destinations", "properties", "ai_places"):
+        cache.invalidate_namespace(namespace)
+    complete = finish_account_cleanup(db, auth_db, user_id, document_storage, nosql_store)
+    if not complete:
+        response.status_code = 202
+    return {"status": "deleted" if complete else "cleanup_pending"}
+
+
 @app.patch("/api/v1/profile")
 def update_profile(payload: dict, user: User = Depends(current_user), db: Session = Depends(get_db)):
     if "name" in payload:
@@ -660,7 +678,7 @@ def update_profile(payload: dict, user: User = Depends(current_user), db: Sessio
 def password_reset_request(payload: dict, request: Request, db: Session = Depends(get_db)):
     auth_throttle(request)
     email = require_text(payload, "email", 320).lower()
-    user = db.query(User).filter(func.lower(User.email) == email).first()
+    user = db.query(User).filter(func.lower(User.email) == email, User.role != DELETED_ROLE).first()
     # The local build deliberately returns the same response for known and unknown addresses.
     if user and not PRODUCTION:
         import secrets
@@ -685,8 +703,10 @@ def password_reset_confirm(payload: dict, request: Request, db: Session = Depend
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     if row.expires_at.replace(tzinfo=None) <= now: raise HTTPException(410,"Reset token has expired.")
     user=db.get(User,row.user_id)
-    credential=auth_db.get(AuthUser,user.email) if user else None
-    if not user or not credential: raise HTTPException(400,"Account credentials could not be found.")
+    if not user or user.role == DELETED_ROLE:
+        raise HTTPException(400,"Account credentials could not be found.")
+    credential=auth_db.get(AuthUser,user.email)
+    if not credential: raise HTTPException(400,"Account credentials could not be found.")
     claimed = db.query(AuthToken).filter(AuthToken.id == row.id, AuthToken.used_at.is_(None), AuthToken.expires_at > now).update({"used_at": now})
     if not claimed:
         raise HTTPException(400, "Reset token is invalid or has already been used.")
@@ -727,6 +747,22 @@ def create_group(payload: dict, user: User = Depends(current_user), db: Session 
     return {**plain(group), "members": [plain(db.query(GroupMember).filter_by(group_id=group.id).first())]}
 
 
+@app.get("/api/v1/groups/invitations")
+def list_my_group_invitations(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if PRODUCTION and not user.email_verified:
+        return []
+    rows = (
+        db.query(GroupMember, TravelGroup.name)
+        .join(TravelGroup, TravelGroup.id == GroupMember.group_id)
+        .filter(func.lower(GroupMember.email) == user.email.lower(), GroupMember.status == "pending",
+                GroupMember.invite_token.isnot(None), GroupMember.invite_expires_at > utcnow())
+        .order_by(GroupMember.id.desc())
+        .all()
+    )
+    return [{"group": name, "expires_at": plain(row.invite_expires_at),
+             "share_url": f"/invite/group/{row.invite_token}"} for row, name in rows]
+
+
 @app.get("/api/v1/groups/{group_id}")
 def get_group(group_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     group = require_group_access(db, group_id, user, admin=True)
@@ -734,6 +770,47 @@ def get_group(group_id: int, user: User = Depends(current_user), db: Session = D
     member_trips = db.query(TripMember.trip_id).filter_by(user_id=user.id)
     trips = db.query(Trip).filter(Trip.group_id == group.id, or_(Trip.owner_id == user.id, Trip.id.in_(member_trips))).order_by(Trip.created_at.desc()).all()
     return {**plain(group), "members": [plain(x) for x in members], "trips": [serialize_trip(db, t, user) for t in trips], "activity": [plain(x) for x in db.query(Activity).filter_by(entity="group", entity_id=group.id).order_by(Activity.created_at.desc()).limit(12).all()]}
+
+
+@app.get("/api/v1/groups/{group_id}/chat")
+def get_group_chat(group_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_group_access(db, group_id, user)
+    chat = db.query(GroupChatMessage).filter_by(group_id=group_id)
+    rows = chat.order_by(GroupChatMessage.id.desc()).limit(60).all()
+    # Keep the last shared itinerary visible even after it scrolls out of recent messages.
+    older_plan = None
+    if rows and not any(row.plan for row in rows):
+        older_plan = chat.filter(GroupChatMessage.plan.isnot(None)).order_by(GroupChatMessage.id.desc()).first()
+    return {"messages": plain(list(reversed(rows))), "older_plan": plain(older_plan)}
+
+
+@app.post("/api/v1/groups/{group_id}/chat", status_code=201)
+def post_group_chat(group_id: int, payload: dict, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    require_group_access(db, group_id, user)
+    trip_id = payload.get("trip_id")
+    body = require_text(payload, "body", 2000, optional=trip_id is not None)
+    plan = None
+    if trip_id is not None:
+        if type(trip_id) is not int or trip_id <= 0:
+            raise HTTPException(422, "Choose a linked trip.")
+        trip = db.query(Trip).filter_by(id=trip_id, group_id=group_id, owner_id=user.id).first()
+        if not trip:
+            raise HTTPException(404, "Only the organiser can share a trip linked to this group.")
+        items = db.query(ItineraryItem).filter_by(trip_id=trip.id).order_by(
+            ItineraryItem.day, ItineraryItem.time, ItineraryItem.id,
+        ).all()
+        # Publish only planning fields. This does not grant access to the trip workspace.
+        plan = {key: plain(getattr(trip, key)) for key in (
+            "name", "destination", "departure", "start_date", "end_date", "accommodation",
+            "budget_pp", "description", "status",
+        )}
+        plan["itinerary"] = [
+            {key: getattr(item, key) for key in ("day", "time", "title", "location")} for item in items
+        ]
+    row = GroupChatMessage(group_id=group_id, author_id=user.id, author_name=user.name, body=body, plan=plan)
+    db.add(row)
+    db.commit()
+    return plain(row)
 
 
 @app.patch("/api/v1/groups/{group_id}")
@@ -760,7 +837,7 @@ def invite_group_member(group_id: int, payload: dict, user: User = Depends(curre
     existing = db.query(GroupMember).filter_by(group_id=group_id, email=email).first()
     if existing and existing.status in ("active", "pending"):
         raise HTTPException(409, "This person is already in the group or has an open invitation.")
-    linked_user = db.query(User).filter(func.lower(User.email) == email).first()
+    linked_user = db.query(User).filter(func.lower(User.email) == email, User.role != DELETED_ROLE).first()
     invitee_name = require_text(payload, "name", 100, True) or (linked_user.name if linked_user else email.split("@")[0])
     import secrets
     token = secrets.token_urlsafe(32)
@@ -771,7 +848,7 @@ def invite_group_member(group_id: int, payload: dict, user: User = Depends(curre
         row = GroupMember(group_id=group_id, user_id=linked_user.id if linked_user else None, name=invitee_name, email=email, status="pending", invite_token=token, invite_expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=7))
         db.add(row)
     audit(db, user.id, "group", group_id, "group.invitation_created", {"email": email})
-    if linked_user: notify(db, linked_user.id, "group", "You're invited to a travel group", f"{user.name} invited you to {group.name}.", "/groups")
+    if linked_user: notify(db, linked_user.id, "group", "You're invited to a travel group", f"{user.name} invited you to {group.name}.", "/groups#group-invitations")
     db.commit()
     return {**plain(row), "share_url": f"/invite/group/{token}", "delivery": "pending email provider configuration"}
 
@@ -789,10 +866,17 @@ def respond_group_invite(token: str, payload: dict, user: User = Depends(current
     row = db.query(GroupMember).filter_by(invite_token=token, status="pending").first()
     if not row or row.email.lower() != user.email.lower(): raise HTTPException(404, "Invitation not found for this account.")
     if not row.invite_expires_at or row.invite_expires_at.replace(tzinfo=None) < utcnow().replace(tzinfo=None): raise HTTPException(410, "This invitation has expired.")
-    action = payload.get("action")
-    if action not in ("accept", "decline"): raise HTTPException(422, "Choose accept or decline.")
-    row.status = "active" if action == "accept" else "declined"; row.user_id = user.id; row.invite_token = None
-    audit(db, user.id, "group", row.group_id, f"group.invitation_{action}"); db.commit()
+    if PRODUCTION and not user.email_verified:
+        raise HTTPException(403, "Verify your email address before accepting this group invitation.")
+    if payload.get("action") != "accept":
+        raise HTTPException(422, "Group invitations can only be accepted.")
+    accepted = db.query(GroupMember).filter_by(id=row.id, invite_token=token, status="pending").update({
+        "status": "active", "user_id": user.id, "invite_token": None,
+    })
+    if not accepted:
+        raise HTTPException(409, "This invitation is no longer pending.")
+    audit(db, user.id, "group", row.group_id, "group.invitation_accept")
+    db.commit()
     return plain(row)
 
 
@@ -804,6 +888,8 @@ def resend_group_invite(group_id: int, member_id: int, user: User = Depends(curr
     if not row: raise HTTPException(404,"Pending invitation not found.")
     import secrets
     token=secrets.token_urlsafe(32); row.invite_token=token; row.invite_expires_at=datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(days=7)
+    notify(db, row.user_id, "group", "Your group invitation was renewed",
+           f"{user.name} renewed your invitation to {group.name}.", "/groups#group-invitations")
     db.commit(); return {**plain(row),"share_url":f"/invite/group/{token}","delivery":"pending email provider configuration"}
 
 
@@ -829,14 +915,6 @@ def remove_group_member(group_id: int, member_id: int, user: User = Depends(curr
 
 
 # Trips, participants, itineraries, polls and shared expenses
-def commit_trip_change(db: Session, trip_id: int, actor_id: int, event_type: str, record_id: int) -> None:
-    event_streamer.emit_in_tx(db, topic="trip-events", event_type=event_type,
-                              aggregate_type="trip", aggregate_id=trip_id,
-                              actor_id=actor_id, payload={"record_id": record_id})
-    db.commit()
-    event_streamer.publish_local(db)
-
-
 @app.get("/api/v1/trips")
 def list_trips(user: User = Depends(current_user), db: Session = Depends(get_db)):
     visibility = [Trip.owner_id == user.id, TripMember.user_id == user.id]
@@ -878,7 +956,7 @@ def create_trip(payload: dict, user: User = Depends(current_user), db: Session =
     audit(db,user.id,"trip",trip.id,"trip.created",{"group_id":group.id if group else None})
     event_streamer.emit_in_tx(db,topic="trip-events",event_type="trip.created",aggregate_type="trip",aggregate_id=trip.id,actor_id=user.id,payload={"name":trip.name,"destination":trip.destination})
     db.commit()
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return serialize_trip(db, trip, user)
 
 
@@ -926,7 +1004,7 @@ def update_interest(trip_id: int, payload: InterestData, user: User = Depends(cu
         row=TripMember(trip_id=trip_id,user_id=user.id,name=user.name,email=user.email); db.add(row)
     row.interest=payload.interest; row.note=payload.note[:1000]
     row.invite_token=None
-    notify(db,trip.owner_id,"trip",f"{user.name} responded to {trip.name}",f"Response: {payload.interest.replace('_',' ')}.","/trips")
+    notify(db,trip.owner_id,"trip",f"{user.name} responded to {trip.name}",f"Response: {payload.interest.replace('_',' ')}.",f"/trips/{trip.id}/participants")
     audit(db,user.id,"trip",trip.id,"trip.interest_updated",{"interest":payload.interest}); db.commit()
     return serialize_trip(db,trip,user)
 
@@ -940,7 +1018,7 @@ def invite_trip_member(trip_id: int,payload: dict,user: User=Depends(current_use
     row=db.query(TripMember).filter_by(trip_id=trip_id,email=email).first()
     if row and (row.user_id == trip.owner_id or participating(trip, row)):
         raise HTTPException(409,"This person is already participating.")
-    account=db.query(User).filter(func.lower(User.email)==email).first()
+    account=db.query(User).filter(func.lower(User.email)==email, User.role != DELETED_ROLE).first()
     import secrets
     row = row or TripMember(trip_id=trip_id, email=email)
     row.user_id = account.id if account and (not PRODUCTION or account.email_verified) else None
@@ -948,7 +1026,7 @@ def invite_trip_member(trip_id: int,payload: dict,user: User=Depends(current_use
     row.interest = "invited"
     row.invite_token = secrets.token_urlsafe(32)
     row.invite_expires_at = utcnow().replace(tzinfo=None) + timedelta(days=7)
-    db.add(row); notify(db,account.id if account else None,"trip",f"Trip invitation: {trip.name}",f"{user.name} invited you to a trip.","/trips"); db.commit(); return {**plain(row),"share_url":f"/invite/trip/{row.invite_token}","delivery":"pending email provider configuration"}
+    db.add(row); notify(db,account.id if account else None,"trip",f"Trip invitation: {trip.name}",f"{user.name} invited you to a trip.",f"/trips/{trip.id}" if row.user_id else "/trips"); db.commit(); return {**plain(row),"share_url":f"/invite/trip/{row.invite_token}","delivery":"pending email provider configuration"}
 
 
 @app.get("/api/v1/trips/invitations/{token}")
@@ -969,7 +1047,7 @@ def respond_trip_invite(token:str,payload:InterestData,user:User=Depends(current
     if trip.status in ("dropped", "completed"):
         raise HTTPException(409, "This trip is no longer collecting responses.")
     row.user_id=user.id;row.interest=payload.interest;row.note=payload.note[:1000];row.invite_token=None
-    notify(db,trip.owner_id,"trip",f"{user.name} responded to {trip.name}",f"Response: {payload.interest.replace('_',' ')}.","/trips");audit(db,user.id,"trip",trip.id,"trip.invitation_responded",{"interest":payload.interest});db.commit();return plain(row)
+    notify(db,trip.owner_id,"trip",f"{user.name} responded to {trip.name}",f"Response: {payload.interest.replace('_',' ')}.",f"/trips/{trip.id}/participants");audit(db,user.id,"trip",trip.id,"trip.invitation_responded",{"interest":payload.interest});db.commit();return plain(row)
 
 
 @app.post("/api/v1/trips/{trip_id}/confirm")
@@ -983,11 +1061,11 @@ def confirm_trip(trip_id: int,payload: dict,user: User=Depends(current_user),db:
     if count<trip.minimum_size and not force: raise HTTPException(409,f"{count} interested participant(s); {trip.minimum_size} required. Extend the deadline or explicitly continue with fewer.")
     trip.status="confirmed"
     for uid in member_ids(db,trip_id):
-        if uid != user.id: notify(db,uid,"trip",f"{trip.name} is confirmed","The organiser confirmed this TripSync plan. External bookings remain separate.","/trips")
+        if uid != user.id: notify(db,uid,"trip",f"{trip.name} is confirmed","The organiser confirmed this TripSync plan. External bookings remain separate.",f"/trips/{trip.id}")
     audit(db,user.id,"trip",trip.id,"trip.confirmed",{"below_minimum":count<trip.minimum_size})
     event_streamer.emit_in_tx(db,topic="trip-events",event_type="trip.confirmed",aggregate_type="trip",aggregate_id=trip.id,actor_id=user.id,payload={"status":"confirmed"})
     db.commit()
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return serialize_trip(db,trip,user)
 
 
@@ -1009,11 +1087,11 @@ def transition_trip(trip_id:int,payload:dict,user:User=Depends(current_user),db:
     target=payload.get("status")
     if target not in transitions.get(trip.status,set()): raise HTTPException(409,f"Cannot move this trip from {trip.status} to {target}.")
     trip.status=target
-    for uid in set(member_ids(db,trip_id))-{user.id}: notify(db,uid,"trip",f"{trip.name} is now {target}",f"The organiser updated the trip lifecycle to {target}.","/trips")
+    for uid in set(member_ids(db,trip_id))-{user.id}: notify(db,uid,"trip",f"{trip.name} is now {target}",f"The organiser updated the trip lifecycle to {target}.",f"/trips/{trip.id}")
     audit(db,user.id,"trip",trip.id,"trip.lifecycle_changed",{"status":target})
     event_streamer.emit_in_tx(db,topic="trip-events",event_type="trip.lifecycle_changed",aggregate_type="trip",aggregate_id=trip.id,actor_id=user.id,payload={"status":target})
     db.commit()
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return serialize_trip(db,trip,user)
 
 
@@ -1027,11 +1105,11 @@ def drop_trip(trip_id: int,payload: dict,user: User=Depends(current_user),db: Se
         raise HTTPException(422,"Select a cancellation reason from the available options.")
     trip.status="dropped"; trip.drop_reason=reason
     for uid in set(member_ids(db,trip_id)):
-        notify(db,uid,"trip",f"{trip.name} plan was dropped",f"Reason: {reason}. Cancelling this TripSync plan does not cancel bookings made independently through external providers.","/trips")
+        notify(db,uid,"trip",f"{trip.name} plan was dropped",f"Reason: {reason}. Cancelling this TripSync plan does not cancel bookings made independently through external providers.",f"/trips/{trip.id}")
     audit(db,user.id,"trip",trip.id,"trip.dropped",{"reason":reason})
     event_streamer.emit_in_tx(db,topic="trip-events",event_type="trip.dropped",aggregate_type="trip",aggregate_id=trip.id,actor_id=user.id,payload={"reason":reason})
     db.commit()
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return serialize_trip(db,trip,user)
 
 
@@ -1048,24 +1126,18 @@ def add_itinerary(trip_id:int,payload:dict,user:User=Depends(current_user),db:Se
     item=ItineraryItem(trip_id=trip_id,day=int(payload.get("day",1)),time=require_text(payload,"time",10,True),title=require_text(payload,"title",160),location=require_text(payload,"location",160,True),description=require_text(payload,"description",1600,True),cost=positive_number(payload.get("cost",0),"cost"),url=require_text(payload,"url",500,True),created_by=user.id)
     if item.day<1 or item.day>60: raise HTTPException(422,"Day must be between 1 and 60.")
     if item.url and urlparse(item.url).scheme not in ("https","http"): raise HTTPException(422,"Activity links must use http or https.")
-    db.add(item)
-    db.flush()
-    audit(db, user.id, "trip", trip_id, "itinerary.item_added")
-    commit_trip_change(db, trip_id, user.id, "itinerary.item_added", item.id)
-    return plain(item)
+    db.add(item); audit(db,user.id,"trip",trip_id,"itinerary.item_added"); db.commit(); return plain(item)
 
 
 @app.post("/api/v1/trips/{trip_id}/itinerary/{item_id}/vote")
 def vote_itinerary(trip_id:int,item_id:int,user:User=Depends(current_user),db:Session=Depends(get_db)):
     require_trip_access(db,trip_id,user)
-    item=db.query(ItineraryItem).filter_by(id=item_id,trip_id=trip_id).with_for_update().first()
+    item=db.query(ItineraryItem).filter_by(id=item_id,trip_id=trip_id).first()
     if not item: raise HTTPException(404,"Itinerary suggestion not found.")
     votes=list(item.votes or [])
     if user.id in votes: votes.remove(user.id)
     else: votes.append(user.id)
-    item.votes = votes
-    commit_trip_change(db, trip_id, user.id, "itinerary.item_voted", item.id)
-    return plain(item)
+    item.votes=votes; db.commit(); return plain(item)
 
 
 @app.delete("/api/v1/trips/{trip_id}/itinerary/{item_id}")
@@ -1073,9 +1145,7 @@ def delete_itinerary(trip_id:int,item_id:int,user:User=Depends(current_user),db:
     trip=require_trip_access(db,trip_id,user); item=db.query(ItineraryItem).filter_by(id=item_id,trip_id=trip_id).first()
     if not item: raise HTTPException(404,"Itinerary item not found.")
     if trip.owner_id!=user.id and item.created_by!=user.id: raise HTTPException(403,"Only the organiser or suggestion author can remove this item.")
-    db.delete(item)
-    commit_trip_change(db, trip_id, user.id, "itinerary.item_removed", item.id)
-    return {"ok": True}
+    db.delete(item); db.commit(); return {"ok":True}
 
 
 @app.post("/api/v1/trips/{trip_id}/itinerary/{item_id}/reminders",status_code=201)
@@ -1138,7 +1208,7 @@ def add_trip_comment(trip_id:int,payload:dict,user:User=Depends(current_user),db
     body=require_text(payload,"body",2000)
     row=Activity(user_id=user.id,entity="trip",entity_id=trip.id,action="discussion.comment",details={"author":user.name,"body":body})
     db.add(row)
-    for uid in set(member_ids(db,trip_id))-{user.id}: notify(db,uid,"trip",f"New discussion on {trip.name}",f"{user.name} added a comment to the trip discussion.","/trips")
+    for uid in set(member_ids(db,trip_id))-{user.id}: notify(db,uid,"trip",f"New discussion on {trip.name}",f"{user.name} added a comment to the trip discussion.",f"/trips/{trip.id}/discussion")
     db.commit();return plain(row)
 
 
@@ -1222,11 +1292,7 @@ def create_expense(trip_id:int,payload:dict,user:User=Depends(current_user),db:S
         minor_shares[key]+=1
     shares={key:minor/100 for key,minor in minor_shares.items()}
     expense=Expense(trip_id=trip_id,title=require_text(payload,"title",160),category=require_text(payload,"category",40,True) or "Other",amount=amount,currency=currency,exchange_rate_to_inr=exchange_rate,exchange_rate_source=rate_source,exchange_rate_date=rate_date,payer_id=payer,participants=participants,shares=shares)
-    db.add(expense)
-    db.flush()
-    audit(db,user.id,"trip",trip_id,"expense.created",{"amount":amount,"currency":currency,"base_amount_inr":base_total,"exchange_rate_to_inr":exchange_rate,"exchange_rate_source":rate_source,"exchange_rate_date":rate_date})
-    commit_trip_change(db, trip_id, user.id, "expense.created", expense.id)
-    return expense_data(expense)
+    db.add(expense); audit(db,user.id,"trip",trip_id,"expense.created",{"amount":amount,"currency":currency,"base_amount_inr":base_total,"exchange_rate_to_inr":exchange_rate,"exchange_rate_source":rate_source,"exchange_rate_date":rate_date}); db.commit(); return expense_data(expense)
 
 
 @app.get("/api/v1/trips/{trip_id}/expenses/balances")
@@ -1247,8 +1313,12 @@ def expense_balances(trip_id:int,user:User=Depends(current_user),db:Session=Depe
         if settlement.status=="received":
             balances[settlement.from_user_id]=balances.get(settlement.from_user_id,0)+float(settlement.amount)
             balances[settlement.to_user_id]=balances.get(settlement.to_user_id,0)-float(settlement.amount)
-    debtors=[[uid,int(round(-value*100))] for uid,value in balances.items() if value < -0.005]
-    creditors=[[uid,int(round(value*100))] for uid,value in balances.items() if value > 0.005]
+    official_participants = set(member_ids(db,trip_id))
+    historical = set(balances) | {uid for s in settlements for uid in (s.from_user_id, s.to_user_id)}
+    deleted = {uid for (uid,) in db.query(User.id).filter(User.id.in_(historical), User.role == DELETED_ROLE)}
+    members.update({uid: DELETED_NAME for uid in deleted})
+    debtors=[[uid,int(round(-value*100))] for uid,value in balances.items() if uid in official_participants and value < -0.005]
+    creditors=[[uid,int(round(value*100))] for uid,value in balances.items() if uid in official_participants and value > 0.005]
     debtors.sort(key=lambda row:row[0]);creditors.sort(key=lambda row:row[0])
     suggested=[]
     debtor_idx=creditor_idx=0
@@ -1278,11 +1348,7 @@ def create_settlement(trip_id:int,payload:dict,user:User=Depends(current_user),d
     if from_id not in allowed or to_id not in allowed or from_id==to_id: raise HTTPException(422,"Select two different trip participants.")
     if amount<=0: raise HTTPException(422,"Settlement amount must be greater than zero.")
     row=Settlement(trip_id=trip_id,from_user_id=from_id,to_user_id=to_id,amount=amount,note=require_text(payload,"note",300,True),created_by=user.id,status="proposed")
-    db.add(row)
-    db.flush()
-    notify(db,from_id,"expense","Settlement suggestion",f"A TripSync member recorded a proposed settlement of ₹{amount:.2f}.","/trips")
-    commit_trip_change(db, trip_id, user.id, "settlement.created", row.id)
-    return plain(row)
+    db.add(row);notify(db,from_id,"expense","Settlement suggestion",f"A TripSync member recorded a proposed settlement of ₹{amount:.2f}.",f"/trips/{trip_id}/expenses");db.commit();return plain(row)
 
 
 @app.get("/api/v1/trips/{trip_id}/settlements")
@@ -1301,8 +1367,7 @@ def settlement_decision(trip_id:int,settlement_id:int,payload:dict,user:User=Dep
     elif decision=="received" and user.id==row.to_user_id and row.status=="paid": row.status="received"
     elif decision=="dismissed" and user.id in (row.from_user_id,row.to_user_id) and row.status in ("proposed","paid"): row.status="dismissed"
     else: raise HTTPException(403,"Only the payer can mark paid and only the payee can confirm receipt. No payment is sent by TripSync.")
-    commit_trip_change(db, trip_id, user.id, "settlement.updated", row.id)
-    return plain(row)
+    db.commit();return plain(row)
 
 
 @app.post("/api/v1/trips/{trip_id}/expenses/{expense_id}/settle")
@@ -1310,10 +1375,7 @@ def settle_expense(trip_id:int,expense_id:int,user:User=Depends(current_user),db
     require_trip_access(db,trip_id,user); row=db.query(Expense).filter_by(id=expense_id,trip_id=trip_id).first()
     if not row: raise HTTPException(404,"Expense not found.")
     if row.payer_id!=user.id and db.get(Trip,trip_id).owner_id!=user.id: raise HTTPException(403,"Only the payer or organiser can mark this expense settled.")
-    if not row.settled:
-        row.settled = True
-        commit_trip_change(db, trip_id, user.id, "expense.settled", row.id)
-    return plain(row)
+    row.settled=True; db.commit(); return plain(row)
 
 
 # Destination discovery, reviews and moderation reports
@@ -1361,7 +1423,7 @@ def add_review(slug:str,payload:ReviewData,user:User=Depends(current_user),db:Se
     audit(db,user.id,"review",row.id,"review.submitted")
     event_streamer.emit_in_tx(db,topic="review-events",event_type="review.submitted",aggregate_type="review",aggregate_id=row.id,actor_id=user.id,payload={"destination":slug,"rating":row.rating})
     db.commit()
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return {**plain(row),"message":"Thanks. Reviews appear after a moderator approves them."}
 
 
@@ -1665,7 +1727,7 @@ def save_to_trip_shortlist(payload:dict,user:User=Depends(current_user),db:Sessi
     else: raise HTTPException(422,"Choose a destination or property recommendation.")
     item=ItineraryItem(trip_id=trip_id,day=1,time="",title=title,location=location,description=description,cost=cost,created_by=user.id)
     db.add(item);audit(db,user.id,"trip",trip.id,"ai.shortlist_saved",{"type":kind,"id":str(entity_id)})
-    for uid in set(member_ids(db,trip_id))-{user.id}:notify(db,uid,"trip",f"A new idea was shared to {trip.name}",f"{user.name} added {title} to the shared itinerary.","/trips")
+    for uid in set(member_ids(db,trip_id))-{user.id}:notify(db,uid,"trip",f"A new idea was shared to {trip.name}",f"{user.name} added {title} to the shared itinerary.",f"/trips/{trip_id}/itinerary")
     db.commit();return plain(item)
 
 
@@ -1710,7 +1772,7 @@ def concierge(payload:dict,user:User=Depends(current_user),db:Session=Depends(ge
     else: conversation=Conversation(user_id=user.id,messages=messages); db.add(conversation); db.flush()
     audit(db,user.id,"ai",conversation.id,"ai.concierge_used",{"tools":result["tool_calls"],"run_id":result["run_id"]})
     db.commit()
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return {"conversation_id":conversation.id,**result}
 
 
@@ -1728,7 +1790,7 @@ def multi_agent_place_recommendations(payload:dict,user:User=Depends(current_use
     )
     audit(db,user.id,"ai",None,"ai.place_agents_invoked",{"run_id":result["run_id"],"destination":result["requirements"]["destination"]})
     db.commit()
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return result
 
 
@@ -1843,10 +1905,30 @@ def delete_document(document_id:int,user:User=Depends(current_user),db:Session=D
     db.delete(doc); db.commit(); return {"ok":True}
 
 
+NOTIFICATION_SECTIONS = {
+    "group": "/groups#group-invitations", "trip": "/trips", "trip_reminder": "/trips",
+    "expense": "/trips", "partner": "/partner", "property": "/partner", "review": "/discover",
+}
+NOTIFICATION_DETAIL_PATH = re.compile(
+    r"/(?:groups/[1-9]\d*|trips/[1-9]\d*(?:/(?:overview|participants|itinerary|discussion|expenses|polls))?"
+    r"(?:#itinerary-item-[1-9]\d*)?|discover/[a-zA-Z0-9_-]+(?:#destination-reviews)?"
+    r"|partner/(?:business|properties(?:#partner-property-[1-9]\d*)?))"
+)
+
+
+def notification_data(row: Notification):
+    data = plain(row)
+    link = row.link or ""
+    if link not in NOTIFICATION_SECTIONS.values() and not NOTIFICATION_DETAIL_PATH.fullmatch(link):
+        link = NOTIFICATION_SECTIONS.get(row.kind, "/notifications")
+    data["link"] = link
+    return data
+
+
 @app.get("/api/v1/notifications")
 def list_notifications(user:User=Depends(current_user),db:Session=Depends(get_db)):
     deliver_due(db,user.id)
-    return [plain(x) for x in db.query(Notification).filter_by(user_id=user.id).order_by(Notification.created_at.desc()).limit(100).all()]
+    return [notification_data(x) for x in db.query(Notification).filter_by(user_id=user.id).order_by(Notification.created_at.desc()).limit(100).all()]
 
 
 @app.get("/api/v1/notifications/push/status")
@@ -1886,7 +1968,7 @@ def remove_push_device(payload:dict,user:User=Depends(current_user),db:Session=D
 def mark_notification(notification_id:int,user:User=Depends(current_user),db:Session=Depends(get_db)):
     row=db.query(Notification).filter_by(id=notification_id,user_id=user.id).first()
     if not row: raise HTTPException(404,"Notification not found.")
-    row.read=True; db.commit(); return plain(row)
+    row.read=True; db.commit(); return notification_data(row)
 
 
 @app.post("/api/v1/notifications/read-all")
@@ -1910,7 +1992,7 @@ async def notifications_ws(websocket: WebSocket):
             rows = db.query(Notification).filter(
                 Notification.user_id == user.id, Notification.id > last_id,
             ).order_by(Notification.id).limit(100).all()
-            return plain(rows)
+            return [notification_data(row) for row in rows]
 
     try:
         rows = await run_in_threadpool(notifications_after, 0)
@@ -1940,13 +2022,13 @@ def admin_overview(user:User=Depends(require_role("admin")),db:Session=Depends(g
 
 @app.get("/api/v1/admin/users")
 def admin_users(user:User=Depends(require_role("admin")),db:Session=Depends(get_db)):
-    return [{"id":x.id,"email":x.email,"name":x.name,"role":x.role,"email_verified":x.email_verified,"created_at":plain(x.created_at)} for x in db.query(User).order_by(User.created_at.desc()).all()]
+    return [{"id":x.id,"email":x.email,"name":x.name,"role":x.role,"email_verified":x.email_verified,"created_at":plain(x.created_at)} for x in db.query(User).filter(User.role != DELETED_ROLE).order_by(User.created_at.desc()).all()]
 
 
 @app.patch("/api/v1/admin/users/{user_id}")
 def admin_update_user(user_id:int,payload:dict,user:User=Depends(require_role("admin")),db:Session=Depends(get_db)):
-    target=db.get(User,user_id)
-    if not target: raise HTTPException(404,"User not found.")
+    target=db.query(User).filter_by(id=user_id).with_for_update().one_or_none()
+    if not target or target.role == DELETED_ROLE: raise HTTPException(404,"User not found.")
     changes_role = payload.get("role") in ("traveller", "partner", "admin")
     suspension = payload.get("suspended") is True
     if changes_role == suspension or (changes_role and "suspended" in payload) or (suspension and "role" in payload):
@@ -1982,7 +2064,7 @@ def decide_partner(partner_id:int,payload:dict,user:User=Depends(require_role("a
         partner_user.role="partner"
         db.query(UserSession).filter_by(user_id=partner_user.id, revoked=False).update({"revoked":True})
         db.query(PushDevice).filter_by(user_id=partner_user.id).delete()
-    notify(db,row.user_id,"partner",f"Partner verification {decision}",f"Your partner application was {decision}.","/partner"); audit(db,user.id,"partner",row.id,f"partner.{decision}"); db.commit(); return plain(row)
+    notify(db,row.user_id,"partner",f"Partner verification {decision}",f"Your partner application was {decision}.","/partner/business"); audit(db,user.id,"partner",row.id,f"partner.{decision}"); db.commit(); return plain(row)
 
 
 @app.get("/api/v1/admin/properties")
@@ -1997,13 +2079,13 @@ def decide_property(property_id:int,payload:dict,user:User=Depends(require_role(
     decision=payload.get("decision")
     if decision not in ("approved","rejected"): raise HTTPException(422,"Choose approve or reject.")
     row.status=decision; row.verified=decision=="approved"; partner=db.get(Partner,row.partner_id)
-    notify(db,partner.user_id if partner else None,"property",f"Listing {decision}",f"{row.name} was {decision} by TripSync moderation.","/partner")
+    notify(db,partner.user_id if partner else None,"property",f"Listing {decision}",f"{row.name} was {decision} by TripSync moderation.",f"/partner/properties#partner-property-{row.id}")
     audit(db,user.id,"property",row.id,f"property.{decision}")
     event_streamer.emit_in_tx(db,topic="property-events",event_type=f"property.{decision}",aggregate_type="property",aggregate_id=row.id,actor_id=user.id,payload={"name":row.name,"destination":row.destination})
     db.commit()
     cache.invalidate_namespace("properties")
     cache.invalidate_namespace("ai_places")
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return plain(row)
 
 
@@ -2018,11 +2100,15 @@ def decide_review(review_id:int,payload:dict,user:User=Depends(require_role("adm
     if not row: raise HTTPException(404,"Review not found.")
     decision=payload.get("decision")
     if decision not in ("approved","rejected"): raise HTTPException(422,"Choose approve or reject.")
-    row.status=decision; notify(db,row.user_id,"review",f"Your review was {decision}",f"Your destination review was {decision} by moderation.","/discover"); audit(db,user.id,"review",row.id,f"review.{decision}")
+    row.status=decision
+    destination=db.get(Destination,row.destination_id)
+    review_link=f"/discover/{quote(destination.slug, safe='')}#destination-reviews" if destination else "/discover"
+    notify(db,row.user_id,"review",f"Your review was {decision}",f"Your destination review was {decision} by moderation.",review_link)
+    audit(db,user.id,"review",row.id,f"review.{decision}")
     event_streamer.emit_in_tx(db,topic="review-events",event_type=f"review.{decision}",aggregate_type="review",aggregate_id=row.id,actor_id=user.id,payload={"destination_id":row.destination_id})
     db.commit()
     cache.invalidate_namespace("destinations")
-    event_streamer.publish_local(db)
+    event_streamer.flush_outbox(db)
     return plain(row)
 
 
@@ -2063,45 +2149,27 @@ def system_events(limit:int=30,user:User=Depends(require_role("admin")),db:Sessi
 @app.get("/api/v1/events/stream")
 def stream_events(authorization: str = Header(default="")):
     """Stream redacted event metadata only to active admin sessions."""
-    return live_change_stream(bearer_value(authorization))
+    token = bearer_value(authorization)
 
-
-@app.get("/api/v1/trips/{trip_id}/events")
-def stream_trip_changes(trip_id: int, authorization: str = Header(default="")):
-    """Stream refresh hints without exposing another trip's changes or financial payloads."""
-    return live_change_stream(bearer_value(authorization), trip_id)
-
-
-def live_change_stream(token: str, trip_id: int | None = None):
-    def verify_access():
+    def verify_admin():
         with SessionLocal() as db:
             user, _ = resolve_session(db, token)
-            if trip_id is not None:
-                require_trip_access(db, trip_id, user)
-            elif user.role != "admin":
+            if user.role != "admin":
                 raise HTTPException(403, "You don't have permission to do that.")
 
-    verify_access()
-    if event_streamer.distributed and not event_streamer.live_consumer_ready:
-        raise HTTPException(503, "The live event stream is connecting. Try again shortly.")
+    verify_admin()
 
     async def generator():
-        sub = event_streamer.subscribe(trip_id)
+        sub = event_streamer.subscribe()
         try:
             yield 'event: connected\ndata: {"status":"connected"}\n\n'
             while True:
                 try:
-                    event = await asyncio.wait_for(sub.queue.get(), timeout=15)
+                    event = await asyncio.wait_for(sub[1].get(), timeout=15)
                 except TimeoutError:
                     event = None
-                await run_in_threadpool(verify_access)
-                if event is None:
-                    yield ": keepalive\n\n"
-                    continue
-                metadata = event_metadata(event) if trip_id is None else {
-                    "event_id": event["event_id"], "event_type": event["event_type"],
-                }
-                yield f"data: {json.dumps(metadata, default=str)}\n\n"
+                await run_in_threadpool(verify_admin)
+                yield f"data: {json.dumps(event_metadata(event), default=str)}\n\n" if event else ": keepalive\n\n"
         except HTTPException:
             return
         finally:

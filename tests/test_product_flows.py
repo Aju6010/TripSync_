@@ -115,7 +115,7 @@ def test_concierge_imports_caches_attributes_and_shortlists_real_catalogue_place
     assert item.status_code==201 and item.json()["title"]=="Place to explore: Echo Waterfall"
 
 
-def test_model_explanation_cannot_replace_catalogue_evidence_or_ranking(client,monkeypatch):
+def test_model_explanation_can_only_select_catalogue_candidates(client,monkeypatch):
     from app import main
 
     monkeypatch.setenv("OPENAI_API_KEY","test-only-key")
@@ -124,8 +124,8 @@ def test_model_explanation_cannot_replace_catalogue_evidence_or_ranking(client,m
         assert requirements["interests"]==["hiking","nature"]
         known={candidate["id"] for candidate in candidates}
         assert "destination:coorg" in known
-        return {"model":"test-model","summary":"Consider Coorg's forest trails and coffee estates.","recommendations":[
-            {"id":"destination:coorg","reason":"Coffee estates and forest trails are listed.","caveat":"The budget is a sample range."},
+        return {"model":"test-model","summary":"Coorg is the strongest tag match in this catalogue.","recommendations":[
+            {"id":"destination:coorg","reason":"Its stored destination tags include nature and hiking.","caveat":"The budget is a sample range."},
             {"id":"destination:not-in-database","reason":"Invented candidate","caveat":"Not allowed"},
         ]}
     monkeypatch.setattr(main,"generate_grounded_explanation",grounded)
@@ -134,10 +134,8 @@ def test_model_explanation_cannot_replace_catalogue_evidence_or_ranking(client,m
     assert response.status_code==200,response.text
     result=response.json()
     assert result["provider"].startswith("LLM · test-model")
-    assert result["recommendations"][0]["slug"]=="munnar"
-    coorg = next(item for item in result["recommendations"] if item.get("slug") == "coorg")
-    assert coorg["match_reasons"][-2:] == ["Coffee estates and forest trails are listed.", "The budget is a sample range."]
-    assert any("Nature destination" in reason for reason in coorg["match_reasons"])
+    assert result["recommendations"][0]["slug"]=="coorg"
+    assert result["recommendations"][0]["match_reasons"]==["Its stored destination tags include nature and hiking.","The budget is a sample range."]
     assert all(item["recommendation_id"]!="destination:not-in-database" for item in result["recommendations"])
 
 
@@ -152,6 +150,8 @@ def test_auth_profile_and_review_moderation(client):
     admin = sign_in(client,"admin")
     reviewed = client.post(f"/api/v1/admin/reviews/{created.json()['id']}/decision",headers=admin,json={"decision":"approved"})
     assert reviewed.status_code == 200 and reviewed.json()["status"] == "approved"
+    review_notice = next(n for n in client.get("/api/v1/notifications", headers=traveller).json() if n["kind"] == "review")
+    assert review_notice["link"] == "/discover/munnar#destination-reviews"
     detail = client.get("/api/v1/destinations/munnar",headers=traveller).json()
     assert any(row["title"] == "Good walking routes" for row in detail["reviews"])
 

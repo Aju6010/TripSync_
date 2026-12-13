@@ -3,7 +3,7 @@
     "name": "TripSync",
     "slug": "tripsync",
     "version": "1.1.0",
-    "orientation": "default",
+    "orientation": "portrait",
     "platforms": ["ios", "android", "web"],
     "userInterfaceStyle": "light",
     "plugins": ["expo-notifications"],

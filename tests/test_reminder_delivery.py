@@ -20,6 +20,9 @@ def test_background_reminders_enqueue_once_and_push_keeps_booking_details_privat
     assert reminders.deliver_due(db) == 3
     assert reminders.deliver_due(db) == 0
     assert db.query(Notification).filter_by(kind="trip_reminder").count() == 3
+    assert {notice.link for notice in db.query(Notification).filter_by(kind="trip_reminder")} == {
+        "/trips/1/itinerary#itinerary-item-1",
+    }
     assert db.query(ReminderPush).count() == 1
     accepted = []
     monkeypatch.setattr(reminders, "send_expo_push", lambda device_token: accepted.append(device_token) or "accepted")

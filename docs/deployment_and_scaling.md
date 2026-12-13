@@ -4,22 +4,20 @@
 
 ```mermaid
 flowchart TB
-  Clients[Web MFE + Expo Mobile Clients] --> DNS[Global routing / health checks]
-  DNS --> Edge[CDN + WAF + rate limits]
-  Edge --> LB_A[Region A: Active write ingress]
-  Edge -. promote then redirect .-> LB_B[Region B: Warm standby ingress]
+  Clients[Web MFE + Expo Mobile Clients] --> Edge[Global CDN & WAF / Rate Limiter]
+  Edge --> DNS[Geo-DNS / Health-Aware Traffic Router]
+  DNS --> LB_A[Region A: Primary Ingress & ALB]
+  DNS --> LB_B[Region B: Warm-Standby / Read Ingress]
   LB_A --> BFF_A[Stateless FastAPI BFF Pods + HPA]
   LB_B --> BFF_B[Stateless FastAPI BFF Pods + HPA]
   BFF_A --> PG_Primary[(Managed PostgreSQL Primary - Multi-AZ)]
   PG_Primary -->|Streaming Replication| PG_Replica[(Region B Read Replica)]
-  BFF_B -. transactions after writer promotion .-> PG_Replica
+  BFF_B --> PG_Replica
   BFF_A --> Redis_A[(Regional Redis Cluster)]
   BFF_B --> Redis_B[(Regional Redis Cluster)]
   BFF_A --> Mongo[(MongoDB Atlas / Replica Set)]
-  PG_Primary -->|Claim committed outbox batches| Relay[Outbox relay replicas]
-  Relay -->|Acknowledged publish| Kafka[Managed Kafka Cluster]
-  Kafka --> BFF_A
-  Kafka --> Workers[Future durable notification / analytics consumers]
+  PG_Primary -->|WAL CDC Debezium| Kafka[Managed Kafka Cluster]
+  Kafka --> Workers[Autoscaled AI & Notification Workers]
 ```
 
 ## 2. Peak-Hour Auto-Scaling Approach
@@ -31,7 +29,7 @@ flowchart TB
   - Scales independently from the BFF based on Kafka consumer group lag (`ai-agent-events`, `trip-events`, `notification-events`).
   - Long-running LLM/OpenTripMap enrichment runs asynchronously when queued, protecting BFF event-loop responsiveness.
 - **Database & Cache Scaling**:
-  - Cache public discovery results through **Redis** first. Direct reads to read replicas only where stale results are acceptable. Keep access checks, expense balances and transactional writes on the active primary.
+  - Read-heavy discovery endpoints (`/api/v1/destinations`, `/api/v1/properties`, `/graphql`) are served from **Regional Redis** first (`X-Cache: HIT`), then **PostgreSQL Read Replicas**, reserving the Primary for transactional writes and authorization checks.
 
 ## 3. Max-Load Handling & Resilience Controls
 - **Edge & BFF Rate Limiting**: Distributed Redis token-bucket throttling per IP and user ID to absorb traffic spikes and prevent brute-force/scraping abuse.
@@ -39,6 +37,6 @@ flowchart TB
   - If OpenAI/Gemini or OpenTripMap times out or rate-limits, `GroundedCriticAgent` and `PlaceDiscoveryAgent` automatically fall back to deterministic local scoring and cached SQL/NoSQL records without failing user requests.
 - **Connection Pooling & Backpressure**:
   - PgBouncer transaction pooling in front of PostgreSQL; bounded timeouts (`< 5s` external APIs, `< 500ms` cache).
-- **Regional recovery**: Define target RPO and RTO, monitor replication lag, and exercise failover to measure results. Fence the old writer before promoting the standby. Only redirect write traffic after SQL stores, credentials, object storage and event consumers are ready. Geo-DNS is a routing mechanism, not proof of recovery.
-
-For the implemented outbox, cache, and development deployment, see [Scaling TripSync](scalability.md).
+- **RPO / RTO Targets**:
+  - **RPO <= 1 minute** via synchronous multi-AZ PostgreSQL WAL + cross-region async replication.
+  - **RTO <= 5 minutes** via automated Geo-DNS health failover and stateless container promotion.

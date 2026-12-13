@@ -42,17 +42,3 @@ groups:
           severity: warning
         annotations:
           summary: Internal TripSync SLO alert engine reported a firing rule
-      - alert: TripSyncOutboxDeliveryDelayed
-        expr: tripsync_outbox_oldest_pending_seconds > 30
-        for: 2m
-        labels:
-          severity: warning
-        annotations:
-          summary: Committed TripSync events are awaiting delivery
-      - alert: TripSyncLiveConsumerNotReady
-        expr: tripsync_event_consumer_ready == 0
-        for: 1m
-        labels:
-          severity: warning
-        annotations:
-          summary: A TripSync API instance is not assigned to the Kafka event stream

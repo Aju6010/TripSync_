@@ -50,23 +50,24 @@ const newState = () => ({
 });
 let state = newState();
 let opsStream;
-let tripStream;
+let groupChatPoll;
 let renderVersion = 0;
 const $ = (sel, root=document) => root.querySelector(sel);
 const $$ = (sel, root=document) => [...root.querySelectorAll(sel)];
 const esc = (v='') => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const icon = (name, size=17) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]||ICONS.compass}</svg>`;
 const initials = (name='?') => name.split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0]).join('').toUpperCase();
-const money = (value, currency='INR') => new Intl.NumberFormat('en-IN',{style:'currency',currency,maximumFractionDigits:0}).format(Number(value)||0);
+const money = (value, currency='INR', fractionDigits=0) => new Intl.NumberFormat('en-IN',{style:'currency',currency,maximumFractionDigits:fractionDigits}).format(Number(value)||0);
 const dateFmt = (value, opts={month:'short',day:'numeric'}) => { if(!value) return 'Dates flexible'; const text=String(value); const d=new Date(/^\d{4}-\d{2}-\d{2}$/.test(text)?`${text}T12:00:00`:text); return isNaN(d)?'Date unavailable':new Intl.DateTimeFormat('en-IN',opts).format(d); };
 const imageUrl = value => /^https:\/\//i.test(value||'') ? esc(value) : '';
 const relativeTime = value => { const d=new Date(value||Date.now()); const days=Math.max(0,Math.floor((Date.now()-d)/86400000)); return days===0?'Today':days===1?'Yesterday':`${days} days ago`; };
 const roleTitle = role => ({traveller:'Traveller',partner:'Property partner',admin:'Administrator',suspended:'Suspended'}[role]||'Traveller');
-const titleMap = {home:'Overview',trips:'My trips','trip-detail':'Trip workspace',groups:'Travel groups','group-detail':'Group details',discover:'Destination discovery','destination-detail':'Destination details',stays:'Stay search','property-detail':'Stay details',concierge:'AI place agents',budget:'Budget intelligence',documents:'Document vault',notifications:'Notifications',observability:'System & MFE ops',settings:'Profile & settings',partner:'Partner workspace',admin:'Admin console',about:'About TripSync',privacy:'Privacy',terms:'Terms'};
+const AI_PLANNER_TITLE = 'Plan with AI';
+const titleMap = {home:'Overview',trips:'My trips','trip-detail':'Trip workspace',groups:'Travel groups','group-detail':'Group details',discover:'Destination discovery','destination-detail':'Destination details',stays:'Stay search','property-detail':'Stay details',concierge:AI_PLANNER_TITLE,budget:'Budget intelligence',documents:'Document vault',notifications:'Notifications',observability:'System & MFE ops',settings:'Profile & settings',partner:'Partner workspace',admin:'Admin console',about:'About TripSync',privacy:'Privacy',terms:'Terms'};
 const menuItems = [
   {id:'home',name:'Overview',icon:'home',primary:true}, {id:'trips',name:'My trips',icon:'plane',primary:true},
   {id:'groups',name:'Groups',icon:'users',primary:true}, {id:'discover',name:'Discover',icon:'map',primary:true},
-  {id:'stays',name:'Stays',icon:'bed'}, {id:'concierge',name:'AI place agents',icon:'spark'}, {id:'budget',name:'Budget planner',icon:'wallet'},
+  {id:'stays',name:'Stays',icon:'bed'}, {id:'concierge',name:AI_PLANNER_TITLE,icon:'spark'}, {id:'budget',name:'Budget planner',icon:'wallet'},
   {id:'documents',name:'Documents',icon:'file'}, {id:'notifications',name:'Notifications',icon:'bell'}, {id:'observability',name:'System & MFE',icon:'shield',adminOnly:true}, {id:'settings',name:'Settings',icon:'settings'},
 ];
 const visibleMenuItems = () => menuItems.filter(item => !item.adminOnly || state.user?.role === 'admin');
@@ -85,7 +86,9 @@ async function api(path, options={}) {
   if(!response.ok) {
     if(response.status===401 && token && token===state.token && !path.includes('/auth/login')) signOut(false);
     const message=typeof data==='object'?(data.detail||data.message||`Request failed (${response.status})`):`Request failed (${response.status})`;
-    throw new Error(typeof message==='string'?message:JSON.stringify(message));
+    const error = new Error(typeof message==='string'?message:JSON.stringify(message));
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -107,15 +110,7 @@ function empty(title, body, action='', actionLabel='Get started', iconName='comp
   return `<div class="empty-state"><div><div class="empty-icon">${icon(iconName,21)}</div><h3>${esc(title)}</h3><p>${esc(body)}</p>${action?`<button class="button small" data-action="${esc(action)}">${icon('plus',14)} ${esc(actionLabel)}</button>`:''}</div></div>`;
 }
 function pageHead(kicker,title,subtitle,action='',label='') {
-  const detailIcons = {'trip-detail':'plane','group-detail':'users','destination-detail':'map','property-detail':'bed','partner':'building','admin':'shield','invite':'link'};
-  const mark = detailIcons[state.page] || menuItems.find(item => item.id === state.page)?.icon || 'compass';
-  return `<header class="page-head">
-    <div class="page-head-copy"><div class="eyebrow">${icon(mark,13)} ${esc(kicker)}</div><h1>${esc(title)}</h1><p class="page-subtitle">${esc(subtitle)}</p></div>
-    <div class="page-head-side${action?'':' stamp-only'}">${action?`<button class="button" data-action="${esc(action)}">${icon(action.startsWith('open-')?'arrow':'plus',15)} ${esc(label)}</button>`:''}${pageStamp(mark)}</div>
-  </header>`;
-}
-function pageStamp(symbol) {
-  return `<span class="page-stamp" aria-hidden="true">${icon(symbol,25)}<span>TRIPSYNC</span></span>`;
+  return `<div class="page-head"><div><div class="eyebrow">${esc(kicker)}</div><h1>${esc(title)}</h1><p class="page-subtitle">${esc(subtitle)}</p></div>${action?`<button class="button" data-action="${esc(action)}">${icon('plus',15)} ${esc(label)}</button>`:''}</div>`;
 }
 function cardImage(url, alt, heightClass='') {
   const src=imageUrl(url); return `<div class="place-image ${heightClass}">${src?`<img src="${src}" alt="${esc(alt)}" loading="lazy">`:''}</div>`;
@@ -151,7 +146,7 @@ function renderLanding() {
           <h1 id="landing-title">Big trip energy.<br><span>One shared plan.</span></h1>
           <p>Find places you’ll all love, build the itinerary, and keep tickets and shared costs together.</p>
           <div class="travel-ctas">
-            <button class="travel-button travel-primary" type="button" data-action="landing-auth" data-register="true" data-next="concierge">Plan with AI ${icon('arrow',17)}</button>
+            <button class="travel-button travel-primary" type="button" data-action="landing-auth" data-register="true" data-next="concierge">${AI_PLANNER_TITLE} ${icon('arrow',17)}</button>
             <a class="travel-button travel-outline" href="#landing-destinations">Explore destinations</a>
           </div>
           <figure class="travel-hero-postcard">
@@ -188,117 +183,99 @@ function renderLanding() {
 }
 
 function renderAuth(register=false) {
-  $('#app').innerHTML=`<main class="auth-shell">
-    <section class="auth-art"><div class="brand"><span class="brand-mark">${icon('compass',20)}</span><span>Trip<em>Sync.</em></span></div>
-      <div class="auth-art-copy"><div class="eyebrow">${icon('spark',13)} The group trip, sorted</div><h1>Good trips start with a shared plan.</h1><p>Bring your itinerary, tickets and shared costs together. Leave room for the good surprises.</p></div>
-      <figure class="auth-postcard"><img src="/assets/landing-munnar.webp" alt="Rolling tea fields in Munnar" width="900" height="675"><figcaption>Munnar · From the TripSync postcard collection</figcaption>${pageStamp('map')}</figure>
-    </section>
-    <section class="auth-panel"><div class="auth-form-wrap"><button class="link-button" style="margin-bottom:20px" type="button" data-action="show-landing">${icon('back',14)} Back to TripSync</button><div class="eyebrow">${register?'Create your account':'Welcome back'}</div><h2 tabindex="-1">${register?'Start planning together':'Sign in to TripSync'}</h2><p class="auth-subtitle">${register?'Create a traveller account. You can skip preferences and add them later.':'Your group plans, trip decisions and saved ideas are ready when you are.'}</p>
+  const forPlanner = state.afterAuth?.page === 'concierge';
+  const heading = forPlanner
+    ? (register ? 'Create your account' : 'Sign in to continue')
+    : (register ? 'Start planning together' : 'Sign in to TripSync');
+  const subtitle = forPlanner
+    ? (register ? 'Create a TripSync account to open the trip planner.' : 'Sign in to open the trip planner.')
+    : (register ? 'Create a traveller account. You can skip preferences and add them later.' : 'Your group plans, trip decisions and saved ideas are ready when you are.');
+  const authForm = `<div class="auth-form-wrap">
+      ${forPlanner?'':`<button class="link-button" style="margin-bottom:20px" type="button" data-action="show-landing">${icon('back',14)} Back to TripSync</button><div class="eyebrow">${register?'Create your account':'Welcome back'}</div>`}
+      <h2 tabindex="-1">${heading}</h2><p class="auth-subtitle">${subtitle}</p>
       <form class="auth-form" data-form="${register?'register':'login'}">${register?`<div class="field"><label for="auth-name">Full name</label><input id="auth-name" name="name" required minlength="2" maxlength="100" autocomplete="name" placeholder="Your name"></div>`:''}
       <div class="field"><label for="auth-email">Email address</label><input id="auth-email" name="email" required type="email" autocomplete="email" placeholder="you@example.com"></div>
       <div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" required type="password" minlength="8" maxlength="128" autocomplete="${register?'new-password':'current-password'}" placeholder="At least 8 characters"></div>
       ${!register?`<button type="button" class="link-button" data-action="password-reset" style="justify-self:end">Forgot password?</button>`:''}
       <button type="submit" class="button" style="width:100%;margin-top:4px">${register?'Create account':'Sign in'} ${icon('arrow',14)}</button></form>
       <div class="auth-bottom">${register?'Already have an account?':'New to TripSync?'} <button data-action="auth-toggle" data-register="${!register}">${register?'Sign in':'Create an account'}</button></div><p class="small-muted" style="text-align:center;margin-top:13px"><a class="link-button" href="/offline.html">Open encrypted offline travel vault</a></p>
-    </div></section></main>`;
+    </div>`;
+  $('#app').innerHTML = forPlanner ? `<div class="ai-auth">
+    <header class="travel-nav travel-wrap">
+      <a class="travel-brand" href="/" aria-label="TripSync home">${icon('compass',25)} TripSync<span>.</span></a>
+      <button type="button" class="travel-button travel-outline" data-action="show-landing">${icon('back',14)} Back to TripSync</button>
+    </header>
+    <main class="travel-hero">
+      <div class="travel-wrap ai-auth-inner">
+        <div class="travel-kicker">${icon('spark',13)} YOUR AI TRIP PLANNER</div>
+        <h1>${AI_PLANNER_TITLE}</h1>
+        <p>Get place ideas and a day-by-day plan that fits your group.</p>
+        ${authForm}
+      </div>
+    </main>
+  </div>` : `<main class="auth-shell">
+    <section class="auth-art"><a class="brand auth-brand" href="/" aria-label="TripSync landing page"><span class="brand-mark">${icon('compass',20)}</span><span>TripSync<em>.</em></span></a>
+      <div class="auth-art-copy"><div class="eyebrow">A better way to go together</div><h1>Good trips start with a shared plan.</h1><p>Bring the group chat, destination ideas, decisions, itinerary and shared costs into one place. Leave room for the good surprises.</p><div class="auth-stats"><div><strong>One plan</strong><span>for the whole group</span></div><div><strong>Clear choices</strong><span>everyone can see</span></div><div><strong>Less chasing</strong><span>more looking forward</span></div></div></div>
+    </section>
+    <section class="auth-panel">${authForm}</section>
+  </main>`;
   $('.auth-form-wrap h2')?.focus({preventScroll:true});
 }
 
-function selectStartingPage() {
-  const invite=location.pathname.match(/^\/invite\/(group|trip)\/([^/]+)$/);
-  if(invite){state.inviteType=invite[1];state.inviteToken=invite[2];state.page='invite';return;}
-  if(state.afterAuth?.destination){state.selectedDestination=state.afterAuth.destination;state.page='destination-detail';}
-  else state.page=state.afterAuth?.page||'home';
-  state.afterAuth=null;
+function appRoute(pathname) {
+  const name=pathname.replace(/\/$/,'').slice(1);
+  const invite=name.match(/^invite\/(group|trip)\/([a-zA-Z0-9_-]+)$/);
+  if(invite)return {page:'invite',inviteType:invite[1],inviteToken:invite[2]};
+  const group=name.match(/^groups\/([1-9]\d*)$/);
+  if(group)return {page:'group-detail',selectedGroup:Number(group[1])};
+  const trip=name.match(/^trips\/([1-9]\d*)(?:\/(overview|participants|itinerary|polls|expenses|discussion))?$/);
+  if(trip)return {page:'trip-detail',selectedTrip:Number(trip[1]),tripTab:trip[2]||'overview'};
+  const destination=name.match(/^discover\/([a-zA-Z0-9_-]+)$/);
+  if(destination)return {page:'destination-detail',selectedDestination:destination[1]};
+  const partner=name.match(/^partner(?:\/(business|properties|offers|analytics))?$/);
+  if(partner)return {page:'partner',partnerTab:partner[1]&&partner[1]!=='properties'?partner[1]:'overview'};
+  if(!name)return {page:'home'};
+  if(menuItems.some(item=>item.id===name)||['admin','about','privacy','terms'].includes(name))return {page:name};
+  return null;
 }
 
-function signOut(showToast=true) {
+function selectStartingPage() {
+  const route=appRoute(location.pathname);
+  const next=state.afterAuth;
+  state.afterAuth=null;
+  if(route && route.page!=='home'){Object.assign(state,route);return;}
+  if(next?.destination){state.selectedDestination=next.destination;state.page='destination-detail';}
+  else state.page=next?.page||'home';
+}
+
+function focusRouteTarget() {
+  const targetId=location.hash.slice(1);
+  if(!targetId)return;
+  const target=document.getElementById(targetId);
+  if(target && target.closest('.main')){
+    target.tabIndex=-1;
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:'start'});
+  }
+}
+
+function clearSession() {
   const old=state.token;
   sessionStorage.removeItem('tripsync_token');
   state=newState();
   renderVersion++;
   clearInterval(pollTimer);
   opsStream?.abort();
-  stopTripStream();
+  stopGroupChatPoll();
   closeModal();
+  return old;
+}
+
+function signOut(showToast=true) {
+  const old=clearSession();
   if(old && showToast) fetch(`${API}/auth/logout`,{method:'POST',headers:{Authorization:`Bearer ${old}`}}).catch(()=>{});
   if(showToast){toast('Signed out on this tab.');history.replaceState({},'','/');renderLanding();}
   else renderAuth(false);
-}
-
-function stopTripStream() {
-  tripStream?.controller.abort();
-  tripStream = null;
-}
-
-function renderTripLiveStatus() {
-  const banner = $('#trip-live-status');
-  if (!banner) return;
-  banner.querySelector('span').textContent = state.tripLiveDirty
-    ? 'Someone changed the itinerary or shared costs. Refresh to see the latest.'
-    : tripStream?.connected ? 'Listening for group changes.' : 'Connecting to live updates…';
-  banner.querySelector('button').hidden = !state.tripLiveDirty;
-}
-
-async function startTripStream(tripId) {
-  if (tripStream?.tripId === tripId) {
-    renderTripLiveStatus();
-    return;
-  }
-  stopTripStream();
-  const stream = { tripId, controller: new AbortController(), connected: false, connectedBefore: false };
-  tripStream = stream;
-  const { signal } = stream.controller;
-  renderTripLiveStatus();
-  try {
-    while (!signal.aborted) {
-      try {
-        const response = await fetch(`${API}/trips/${tripId}/events`, {
-          headers: { Authorization: `Bearer ${state.token}` }, signal,
-        });
-        if ([401, 403, 404].includes(response.status)) {
-          stopTripStream();
-          const banner = $('#trip-live-status');
-          if (banner) banner.querySelector('span').textContent = 'Live updates are unavailable for this session.';
-          return;
-        }
-        if (response.ok && response.body) {
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done || signal.aborted) break;
-              buffer += decoder.decode(value, { stream: true });
-              let end;
-              while ((end = buffer.indexOf('\n\n')) !== -1) {
-                const frame = buffer.slice(0, end);
-                buffer = buffer.slice(end + 2);
-                if (frame.startsWith('event: connected')) {
-                  if (stream.connectedBefore) state.tripLiveDirty = true;
-                  stream.connected = stream.connectedBefore = true;
-                } else if (frame.startsWith('data: ')) {
-                  state.tripLiveDirty = true;
-                }
-                renderTripLiveStatus();
-              }
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        }
-      } catch {
-        // A network interruption is recoverable. Refresh canonical data after reconnect.
-      }
-      if (signal.aborted) break;
-      stream.connected = false;
-      renderTripLiveStatus();
-      await new Promise(resolve => window.setTimeout(resolve, 3000));
-    }
-  } finally {
-    if (tripStream === stream) tripStream = null;
-  }
 }
 
 async function toggleOpsStream() {
@@ -355,12 +332,12 @@ async function toggleOpsStream() {
 }
 
 function navButton(item, active, unread) {
-  return `<button class="nav-link ${active?'active':''} ${item.primary?'mobile-primary':''}" data-page="${item.id}" aria-label="${esc(item.name)}" title="${esc(item.name)}"${active?' aria-current="page"':''}>${icon(item.icon,17)}<span class="nav-text">${esc(item.name)}</span>${item.id==='notifications'&&unread?`<span class="nav-count">${unread}</span>`:''}</button>`;
+  return `<button class="nav-link ${active?'active':''} ${item.primary?'mobile-primary':''}" data-page="${item.id}" aria-label="${esc(item.name)}" title="${esc(item.name)}">${icon(item.icon,17)}<span class="nav-text">${esc(item.name)}</span>${item.id==='notifications'&&unread?`<span class="nav-count">${unread}</span>`:''}</button>`;
 }
 function shell(content, unread=0) {
   const activePage=state.page==='trip-detail'?'trips':state.page==='group-detail'?'groups':state.page==='destination-detail'?'discover':state.page==='property-detail'?'stays':state.page;
   const tripCount=state.dashboardData?.trips?.filter(x=>!['completed','dropped'].includes(x.status)).length||0;
-  $('#app').innerHTML=`<div class="app-shell"><aside class="sidebar"><div class="brand"><span class="brand-mark">${icon('compass',20)}</span><span class="brand-word">Trip<em>Sync.</em></span></div>
+  $('#app').innerHTML=`<div class="app-shell"><aside class="sidebar"><button class="brand brand-button" type="button" data-page="home" aria-label="Go to TripSync home"><span class="brand-mark">${icon('compass',20)}</span><span class="brand-word">TripSync<em>.</em></span></button>
     <div class="nav-label">Your workspace</div><nav class="nav-stack" aria-label="Main navigation">${visibleMenuItems().map(x=>navButton(x,activePage===x.id,unread)).join('')}
       ${state.user?.role==='partner'?navButton({id:'partner',name:'Partner portal',icon:'building'},activePage==='partner',unread):''}
       ${state.user?.role==='admin'?navButton({id:'admin',name:'Admin console',icon:'shield'},activePage==='admin',unread):''}
@@ -368,7 +345,7 @@ function shell(content, unread=0) {
     ${tripCount?`<div class="trip-mini"><div class="eyebrow">In the works</div><div class="trip-mini-title">${esc(state.dashboardData.trips.find(x=>!['completed','dropped'].includes(x.status))?.name||'Your next trip')}</div><div class="trip-mini-sub">${tripCount} active plan${tripCount===1?'':'s'}</div><div class="trip-mini-progress"><span style="width:${Math.min(90,24+tripCount*13)}%"></span></div></div>`:''}
     <div class="side-user"><span class="avatar green">${esc(initials(state.user?.name||'TS'))}</span><div class="side-user-info"><div class="side-user-name">${esc(state.user?.name)}</div><div class="side-user-role">${esc(roleTitle(state.user?.role))}</div></div><button class="icon-button more-user" data-action="signout" title="Sign out" aria-label="Sign out">${icon('logout',15)}</button></div>
   </aside>
-  <header class="topbar"><div class="topbar-location"><span class="crumb" aria-hidden="true">TripSync /</span><span class="topbar-title">${esc(titleMap[state.page]||'Workspace')}</span></div><div class="topbar-actions"><span class="role-label">${esc(roleTitle(state.user?.role))}</span>
+  <header class="topbar"><div><button class="crumb" type="button" data-page="home" aria-label="Go to TripSync home">TripSync</button><span class="topbar-title">/ ${esc(titleMap[state.page]||'Workspace')}</span></div><div class="topbar-actions"><span class="small-muted" style="margin-right:4px">${state.user?.role==='admin'?'Admin view':state.user?.role==='partner'?'Partner view':'Traveller view'}</span>
     <button class="icon-button" data-page="notifications" aria-label="Notifications">${icon('bell',17)}${unread?'<span class="dot"></span>':''}</button>
     <button class="role-pill" data-action="signout">${icon('logout',14)} Sign out</button>
     <button class="icon-button mobile-menu" data-action="open-more" aria-label="More pages">${icon('menu',17)}</button>
@@ -377,7 +354,7 @@ function shell(content, unread=0) {
 
 async function start() {
   if('serviceWorker' in navigator)navigator.serviceWorker.register('/service-worker.js').catch(()=>{});
-  if(!state.token){if(location.pathname.startsWith('/invite/'))renderAuth(false);else renderLanding();return;}
+  if(!state.token){if(location.pathname!=='/'&&appRoute(location.pathname))renderAuth(false);else renderLanding();return;}
   try { state.user=await api('/auth/me'); selectStartingPage();await renderPage();pollNotifications(); }
   catch { signOut(false); }
 }
@@ -387,10 +364,7 @@ function pollNotifications(){clearInterval(pollTimer);pollTimer=setInterval(asyn
 async function renderPage() {
   const version = ++renderVersion;
   opsStream?.abort();
-  if (state.page !== 'trip-detail' || tripStream?.tripId !== state.selectedTrip) {
-    stopTripStream();
-    state.tripLiveDirty = false;
-  }
+  stopGroupChatPoll();
   if(!state.user){renderAuth();return;}
   $('#app').innerHTML=`<div class="loading"><span class="spinner"></span></div>`;
   try {
@@ -422,14 +396,28 @@ async function renderPage() {
     }
     if (version === renderVersion && state.user) {
       shell(content,unread);
-      if (state.page === 'trip-detail' && $('#trip-live-status')) startTripStream(state.selectedTrip);
-      else stopTripStream();
+      if (state.page === 'group-detail') startGroupChatPoll();
+      focusRouteTarget();
     }
   } catch(err) {
-    if (version === renderVersion && state.user) shell(`${pageHead('Workspace','That didn’t load','The page could not get the information it needs. Try again when your connection is back.')}<div class="callout red">${icon('close',16)} ${esc(err.message)}</div><button class="button" data-action="refresh-page" style="margin-top:15px">Try again</button>`,0);
+    if (version === renderVersion && state.user) {
+      const unavailable=err.status===403||err.status===404;
+      const fallback={'trip-detail':'trips','group-detail':'groups','destination-detail':'discover'}[state.page];
+      shell(`${pageHead('Workspace',unavailable?'This item is unavailable':'That did not load',err.message)}
+        ${unavailable ? `<div class="form-actions notification-return"><button class="button secondary" data-page="notifications">Back to notifications</button>
+        ${fallback?`<button class="button secondary" data-page="${fallback}">Browse ${fallback==='discover'?'destinations':fallback}</button>`:''}</div>`
+        : '<button class="button" data-action="refresh-page">Try again</button>'}`,0);
+    }
   }
 }
 function go(page){state.page=page; if(page!=='trip-detail')state.selectedTrip=null;if(page!=='group-detail')state.selectedGroup=null;if(page!=='destination-detail')state.selectedDestination=null;if(page!=='property-detail')state.selectedProperty=null;history.replaceState({},'',`/${page==='home'?'':page}`);renderPage();}
+
+function showGroup(groupId) {
+  state.selectedGroup=Number(groupId);
+  state.page='group-detail';
+  history.replaceState({},'',`/groups/${state.selectedGroup}`);
+  return renderPage();
+}
 
 async function renderHome(){
   const data=await api('/dashboard');state.dashboardData=data;
@@ -441,7 +429,7 @@ async function renderHome(){
   return `${pageHead(`${new Intl.DateTimeFormat('en-IN',{weekday:'long',month:'long',day:'numeric'}).format(new Date()).toUpperCase()}`,`Hello, ${esc(state.user.name.split(' ')[0])}.`,`Gather your people, make a few decisions and let the trip take shape.`,'create-trip','Plan a trip')}
   <div class="stats-grid">${stat('plane','Active trip plans',active.length,'Across your invited trips','')}${stat('users','Travel groups',data.groups.length,'Your reusable circles','blue')}${stat('checkCircle','People interested',active.reduce((n,x)=>n+(x.counts?.interested||0),0),'On current trip plans','orange')}${stat('bell','Needs your attention',data.unread_notifications,'Unread notifications','yellow')}</div>
   <div class="dashboard-grid"><div>${next?`<div class="hero-trip"><div class="eyebrow">Your next shared plan · ${esc(next.destination||'Destination open')}</div><h2>${esc(next.name)}</h2><p>${icon('calendar',13)} ${dateFmt(next.start_date)}${next.end_date?` – ${dateFmt(next.end_date,{month:'short',day:'numeric',year:'numeric'})}`:''} &nbsp; · &nbsp; ${next.counts.interested} interested so far</p><button class="button small" data-action="open-trip" data-id="${next.id}">Open trip workspace ${icon('arrow',13)}</button></div>`:empty('There’s room for a first trip','Create a shared plan, invite a group and see who is interested.','create-trip','Create your first trip','plane')}
-    <div class="section-head" style="margin-top:25px"><h2>Recent activity</h2><button class="link-button" data-page="notifications">All notifications ${icon('arrow',12)}</button></div><div class="card">${data.unread_notifications?`<div class="card-pad small-muted">You have <strong>${data.unread_notifications} unread update${data.unread_notifications===1?'':'s'}</strong> from your groups. <button class="link-button" data-page="notifications">Take a look</button></div>`:`<div class="card-pad small-muted">You’re up to date. Group activity will appear here as plans change.</div>`}</div>
+    <div class="section-head" style="margin-top:25px"><h2>Recent activity</h2><button class="link-button" data-page="notifications">All notifications ${icon('arrow',12)}</button></div><div class="card"><div class="small-muted" style="padding:17px 18px">${data.unread_notifications?`You have <strong>${data.unread_notifications} unread update${data.unread_notifications===1?'':'s'}</strong> from your groups. <button class="link-button" data-page="notifications">Take a look</button>`:`You’re up to date. Group activity will appear here as plans change.`}</div></div>
   </div><aside><div class="card hero-side"><div class="section-head"><h3 style="margin:0">${esc(group?.name||'Your travel circle')}</h3><button class="link-button" data-page="groups">View</button></div><p class="small-muted">${esc(group?.description||'Create a reusable group for people you like to travel with.')}</p><div class="member-stack">${(group?.members||[]).filter(x=>x.status==='active').slice(0,4).map((m,i)=>avatar(m.name,['green','blue','orange'][i%3])).join('')}${group?.members?.length>4?`<span class="more">+${group.members.length-4}</span>`:''}</div><div class="progress-row"><span>${group?.members?.filter(x=>x.status==='active').length||0} active members</span><span>${group?.pending_count||0} invited</span></div><div class="progress"><span style="width:${Math.max(12,Math.min(100,(group?.active_count||0)*18))}%"></span></div><button class="button secondary small" data-action="open-group" data-id="${group?.id||''}" style="width:100%;margin-top:15px">Open group</button></div>
     <div class="card card-pad" style="margin-top:15px"><div class="eyebrow">Coming up in the plan</div><div class="timeline-list" style="margin-top:14px">${tripDays.length?tripDays.map(it=>`<div class="timeline-row"><div class="timeline-time">Day ${it.day}<br>${esc(it.time||'—')}</div><div><div class="timeline-title">${esc(it.title)}</div><div class="timeline-meta">${esc(it.location||next.destination||'Location to confirm')}</div></div></div>`).join(''):`<div class="small-muted">Add a suggestion to your trip itinerary to get started.</div>`}</div></div>
     <div class="callout blue" style="margin-top:15px">${icon('shield',15)} Cancelling a TripSync plan never cancels a booking made separately with a provider.</div>
@@ -461,7 +449,6 @@ function tripRow(t){const counts=t.counts||{};return `<article class="trip-row">
 
 async function renderTripDetail(){
   if(!state.selectedTrip){go('trips');return '';}
-  state.tripLiveDirty = false;
   const trip=await api(`/trips/${state.selectedTrip}`);state.tripData=trip;
   if (!trip.workspace_access) {
     const closed = ['completed','dropped'].includes(trip.status);
@@ -476,7 +463,6 @@ async function renderTripDetail(){
   const bannerActions=trip.owner_id===state.user.id?`<button class="button secondary small" data-action="duplicate-trip" data-id="${trip.id}">Duplicate plan</button>`:'';
   return `<button class="link-button" data-page="trips" style="margin-bottom:15px">${icon('back',13)} All trips</button><div class="trip-detail-banner"><div><div class="eyebrow">${esc(trip.destination||'Destination open')} · ${esc(trip.status)}</div><h1>${esc(trip.name)}</h1><p>${icon('calendar',13)} ${dateFmt(trip.start_date)}${trip.end_date?` – ${dateFmt(trip.end_date,{month:'short',day:'numeric',year:'numeric'})}`:''} &nbsp; · &nbsp; ${money(trip.budget_pp)} per person estimated</p></div><div class="banner-actions">${bannerActions}</div></div>
     ${trip.status==='dropped'?`<div class="callout red" style="margin-bottom:14px">${icon('close',15)} Plan dropped: ${esc(trip.drop_reason)}. Cancelling a TripSync plan does not cancel bookings made independently through external providers.</div>`:''}
-    <div class="callout blue" id="trip-live-status"><span role="status">Connecting to live updates…</span><button class="button secondary tiny" data-action="refresh-page" hidden>Refresh trip</button></div>
     <div class="tab-row">${tabs.map(tab=>`<button class="tab-button ${tab===state.tripTab?'active':''}" data-action="trip-tab" data-tab="${tab}">${tab[0].toUpperCase()+tab.slice(1)}${tab==='participants'?` · ${trip.counts?.invited||0}`:''}</button>`).join('')}</div>${content}`;
 }
 function tripOverview(t){const interested=t.counts?.interested||0,minimum=t.minimum_size;const canManage=t.owner_id===state.user.id;const itinerary=t.itinerary||[];
@@ -491,77 +477,230 @@ function tripParticipants(t){const owner=t.owner_id===state.user.id;return `<div
     <aside class="card card-pad"><div class="section-head"><h3 style="margin:0">Your response</h3></div><p class="small-muted">Let the organiser know where you stand. You can change this while the plan is open.</p><div class="grid" style="margin-top:13px"><button class="button small" data-action="interest" data-value="interested" data-id="${t.id}">${icon('check',13)} I’m interested</button><button class="button secondary small" data-action="interest" data-value="maybe" data-id="${t.id}">Maybe</button><button class="button secondary small" data-action="interest" data-value="not_interested" data-id="${t.id}">Can’t make it</button></div><div class="divider"></div><p class="small-muted">Current response: <strong>${esc(t.my_interest||'invited')}</strong></p></aside></div>`;}
 function tripItinerary(t){
   const days=Array.from(new Set((t.itinerary||[]).map(x=>x.day))).sort((a,b)=>a-b);
-  return `<div class="section-head"><div><h2>Shared itinerary</h2><p class="small-muted">Suggestions are collaborative; confirm travel times and operating hours with each provider.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="button secondary small" data-action="compromise-planner" data-id="${t.id}">${icon('users',13)} Resolve a split</button><button class="button small" data-action="add-itinerary" data-id="${t.id}">${icon('plus',13)} Suggest an activity</button></div></div>${!t.itinerary?.length?empty('No itinerary ideas yet','Add a place, meal or activity so your group has something to react to.','add-itinerary','Suggest an activity','calendar'):days.map(day=>`<div class="card card-pad" style="margin-bottom:13px"><div class="eyebrow">Day ${day}</div><div class="timeline-list" style="margin-top:10px">${t.itinerary.filter(x=>x.day===day).map(x=>`<div class="timeline-row"><div class="timeline-time">${esc(x.time||'Any time')}</div><div><div class="timeline-title">${esc(x.title)}</div><div class="timeline-meta">${esc(x.location||'Location to decide')} · ${money(x.cost||0)}</div>${x.description?`<p class="small-muted" style="margin:6px 0 0">${esc(x.description)}</p>`:''}<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="button secondary tiny" data-action="vote-item" data-id="${x.id}" data-trip="${t.id}">${icon('heart',12)} ${x.votes?.length||0} likes</button><button class="button secondary tiny" data-action="set-reminder" data-id="${x.id}" data-trip="${t.id}">${icon('bell',12)} Remind group</button>${x.url?`<a class="link-button" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">More info ${icon('arrow',11)}</a>`:''}<button class="link-button" data-action="delete-item" data-id="${x.id}" data-trip="${t.id}">${icon('trash',12)} Remove</button></div></div></div>`).join('')}</div></div>`).join('')}`;
+  return `<div class="section-head"><div><h2>Shared itinerary</h2><p class="small-muted">Suggestions are collaborative; confirm travel times and operating hours with each provider.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="button secondary small" data-action="compromise-planner" data-id="${t.id}">${icon('users',13)} Resolve a split</button><button class="button small" data-action="add-itinerary" data-id="${t.id}">${icon('plus',13)} Suggest an activity</button></div></div>${!t.itinerary?.length?empty('No itinerary ideas yet','Add a place, meal or activity so your group has something to react to.','add-itinerary','Suggest an activity','calendar'):days.map(day=>`<div class="card card-pad" style="margin-bottom:13px"><div class="eyebrow">Day ${day}</div><div class="timeline-list" style="margin-top:10px">${t.itinerary.filter(x=>x.day===day).map(x=>`<div class="timeline-row" id="itinerary-item-${x.id}"><div class="timeline-time">${esc(x.time||'Any time')}</div><div><div class="timeline-title">${esc(x.title)}</div><div class="timeline-meta">${esc(x.location||'Location to decide')} · ${money(x.cost||0)}</div>${x.description?`<p class="small-muted" style="margin:6px 0 0">${esc(x.description)}</p>`:''}<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="button secondary tiny" data-action="vote-item" data-id="${x.id}" data-trip="${t.id}">${icon('heart',12)} ${x.votes?.length||0} likes</button><button class="button secondary tiny" data-action="set-reminder" data-id="${x.id}" data-trip="${t.id}">${icon('bell',12)} Remind group</button>${x.url?`<a class="link-button" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">More info ${icon('arrow',11)}</a>`:''}<button class="link-button" data-action="delete-item" data-id="${x.id}" data-trip="${t.id}">${icon('trash',12)} Remove</button></div></div></div>`).join('')}</div></div>`).join('')}`;
 }
 function tripPolls(t){return `<div class="section-head"><div><h2>Group polls</h2><p class="small-muted">Vote once per poll; update your vote until the poll closes.</p></div><button class="button small" data-action="create-poll" data-id="${t.id}">${icon('plus',13)} New poll</button></div>${!t.polls?.length?empty('No polls yet','Ask the group to choose dates, activities, a place to stay or any other shared decision.','create-poll','Create a poll','users'):t.polls.map(p=>{const totals=p.choices.map(c=>({c,n:Object.values(p.votes||{}).filter(v=>v.includes(c)).length}));const total=totals.reduce((a,x)=>a+x.n,0);const selected=p.votes?.[String(state.user.id)]||[];return `<div class="card card-pad" style="margin-bottom:13px"><div class="section-head"><h3 style="margin:0">${esc(p.question)}</h3>${p.closed?badge('closed'):`<span class="badge gold">${p.deadline?`Closes ${dateFmt(p.deadline)}`:'Open'}</span>`}</div><div class="small-muted">${total} vote${total===1?'':'s'} · ${p.multi_select?'choose all that apply':'choose one'}</div><form data-form="poll-vote"><input type="hidden" name="trip_id" value="${t.id}"><input type="hidden" name="poll_id" value="${p.id}">${totals.map(x=>`<label class="poll-option"><input type="${p.multi_select?'checkbox':'radio'}" name="${p.multi_select?'choices':'choice'}" value="${esc(x.c)}" ${selected.includes(x.c)?'checked':''} ${p.closed?'disabled':''}><strong>${esc(x.c)}</strong><span class="option-bar"><span style="width:${total?x.n/total*100:0}%"></span></span><span>${x.n}</span></label>`).join('')}${!p.closed?`<div class="form-actions" style="margin-top:10px"><button class="button secondary small" type="submit">Save vote</button></div>`:''}</form>${!p.closed&&p.created_by===state.user.id?`<button class="link-button" data-action="close-poll" data-trip="${t.id}" data-poll="${p.id}" style="margin-top:10px">Close poll</button>`:''}</div>`}).join('')}`;}
-async function tripExpenses(t){let summary={balances:[],settlements:[]};try{summary=await api(`/trips/${t.id}/expenses/balances`)}catch{};const balances=summary.balances||[],settlements=summary.settlements||[];const members=t.members.filter(m=>m.user_id && m.workspace_access);const other=members.find(m=>m.user_id!==state.user.id);const memberOptions=(selectedId)=>members.map(m=>`<option value="${m.user_id}" ${m.user_id===selectedId?'selected':''}>${esc(m.name)}${m.user_id===state.user.id?' (you)':''}</option>`).join('');const settlementRows=settlements.length?settlements.map(s=>`<div class="notification-row"><span class="notice-icon">${icon('checkCircle',15)}</span><div style="flex:1"><h3>${esc(s.from_name)} → ${esc(s.to_name)} · ${money(s.amount)}</h3><p>${esc(s.note||'Recorded settlement')} · ${badge(s.status)}</p><time>${relativeTime(s.created_at)}</time></div>${s.status==='proposed'&&s.from_user_id===state.user.id?`<button class="button secondary tiny" data-action="settlement-decision" data-trip="${t.id}" data-id="${s.id}" data-decision="paid">Mark paid</button>`:''}${s.status==='paid'&&s.to_user_id===state.user.id?`<button class="button secondary tiny" data-action="settlement-decision" data-trip="${t.id}" data-id="${s.id}" data-decision="received">Confirm received</button>`:''}${['proposed','paid'].includes(s.status)&&[s.from_user_id,s.to_user_id].includes(state.user.id)?`<button class="link-button" data-action="settlement-decision" data-trip="${t.id}" data-id="${s.id}" data-decision="dismissed">Dismiss</button>`:''}</div>`).join(''):'<p class="small-muted">No settlement records yet.</p>';return `<div class="two-column"><div><div class="section-head"><div><h2>Shared costs</h2><p class="small-muted">Receipt amounts stay in local currency; balances and suggested settle-up are shown in INR using saved receipt rates. Dated reference rates are available, but bank and card rates may differ. TripSync does not move money.</p></div><button class="button small" data-action="add-expense" data-id="${t.id}">${icon('plus',13)} Add expense</button></div>${!t.expenses?.length?empty('No expenses recorded','Add a shared cost and choose how the group should split it.','add-expense','Add an expense','wallet'):`<div class="card">${t.expenses.map(e=>`<div class="notification-row"><span class="notice-icon">${icon('wallet',15)}</span><div style="flex:1"><h3>${esc(e.title)} ${e.settled?badge('settled'):''}</h3><p>${esc(e.category)} · paid by ${e.payer_id===state.user.id?'you':'a trip participant'} · split across ${e.participants?.length||0}</p><time>${relativeTime(e.created_at)}</time></div><strong style="font-size:13px">${money(e.amount,e.currency)}${e.currency!=='INR'?(e.conversion_state==='converted'?`<div class="small-muted">Approx. ${money(e.base_amount_inr,'INR')} at ${e.exchange_rate_to_inr} INR/${esc(e.currency)}</div>`:'<div class="small-muted" style="color:var(--red)">Needs FX review; excluded from balances</div>'):''}</strong>${!e.settled&&(e.payer_id===state.user.id||t.owner_id===state.user.id)?`<button class="button secondary tiny" data-action="settle-expense" data-trip="${t.id}" data-id="${e.id}">Mark settled</button>`:''}</div>`).join('')}</div>`}<div class="card card-pad" style="margin-top:14px"><div class="section-head"><div><h3 style="margin:0">Settlement records</h3><p class="small-muted">Record a payment arranged outside TripSync.</p></div></div>${settlementRows}<form data-form="settlement-create" style="margin-top:16px"><div class="form-grid"><div class="field"><label for="settlement-from">Paid by</label><select id="settlement-from" name="from_user_id" required>${memberOptions(state.user.id)}</select></div><div class="field"><label for="settlement-to">Paid to</label><select id="settlement-to" name="to_user_id" required>${memberOptions(other?.user_id)}</select></div><div class="field"><label for="settlement-amount">Amount · ₹</label><input id="settlement-amount" name="amount" type="number" min="0.01" step="0.01" required></div><div class="field"><label for="settlement-note">Note</label><input id="settlement-note" name="note" maxlength="300" placeholder="For example, fuel split"></div></div><div class="form-actions"><button class="button small" type="submit" ${other?'':'disabled'}>Record proposed payment</button></div></form></div></div><aside class="card card-pad"><div class="section-head"><h3 style="margin:0">Group balances</h3></div>${balances.length?balances.map(b=>`<div class="balance-row"><span>${esc(b.name)}</span><strong class="${b.net>0?'balance-positive':b.net<0?'balance-negative':''}">${b.net>0?'+':''}${money(b.net)}</strong></div>`).join(''):`<p class="small-muted">Balances will show after the first expense is added.</p>`}<div class="divider"></div><p class="small-muted">Positive means paid more than their share. Negative means their share is still due to the group. Balances and suggested transfers are in INR.</p>${summary.unconverted_expenses?.length?`<div class="callout red" style="margin-top:10px">${icon('shield',14)} ${summary.unconverted_expenses.length} legacy foreign-currency expense(s) lack a saved rate and are excluded from the INR balances. Review those receipts before settling.</div>`:''}${summary.suggested_settlements?.length?`<h4 style="margin:14px 0 7px">Suggested settle-up</h4>${summary.suggested_settlements.map(x=>`<div class="budget-row"><span>${esc(x.from_name)} pays ${esc(x.to_name)}</span><strong>${money(x.amount,'INR')}</strong></div>`).join('')}<p class="small-muted">Greedy netting suggestions; confirm with your group. They are not guaranteed globally minimal.</p>`:''}<div class="callout blue">${icon('shield',14)} Settle payments directly with your group. No money moves through TripSync.</div></aside></div>`;}
+async function tripExpenses(t){let summary={balances:[],settlements:[]};try{summary=await api(`/trips/${t.id}/expenses/balances`)}catch{};const balances=summary.balances||[],settlements=summary.settlements||[];const members=t.members.filter(m=>m.user_id && m.workspace_access);const other=members.find(m=>m.user_id!==state.user.id);const memberOptions=(selectedId)=>members.map(m=>`<option value="${m.user_id}" ${m.user_id===selectedId?'selected':''}>${esc(m.name)}${m.user_id===state.user.id?' (you)':''}</option>`).join('');const settlementRows=settlements.length?settlements.map(s=>`<div class="notification-row"><span class="notice-icon">${icon('checkCircle',15)}</span><div style="flex:1"><h3>${esc(s.from_name)} → ${esc(s.to_name)} · ${money(s.amount)}</h3><p>${esc(s.note||'Recorded settlement')} · ${badge(s.status)}</p><time>${relativeTime(s.created_at)}</time></div>${s.status==='proposed'&&s.from_user_id===state.user.id?`<button class="button secondary tiny" data-action="settlement-decision" data-trip="${t.id}" data-id="${s.id}" data-decision="paid">Mark paid</button>`:''}${s.status==='paid'&&s.to_user_id===state.user.id?`<button class="button secondary tiny" data-action="settlement-decision" data-trip="${t.id}" data-id="${s.id}" data-decision="received">Confirm received</button>`:''}${['proposed','paid'].includes(s.status)&&[s.from_user_id,s.to_user_id].includes(state.user.id)?`<button class="link-button" data-action="settlement-decision" data-trip="${t.id}" data-id="${s.id}" data-decision="dismissed">Dismiss</button>`:''}</div>`).join(''):'<p class="small-muted">No settlement records yet.</p>';return `<div class="two-column"><div><div class="section-head"><div><h2>Shared costs</h2><p class="small-muted">Receipt amounts stay in local currency; balances and suggested settle-up are shown in INR using saved receipt rates. Dated reference rates are available, but bank and card rates may differ. TripSync does not move money.</p></div><button class="button small" data-action="add-expense" data-id="${t.id}">${icon('plus',13)} Add expense</button></div>${!t.expenses?.length?empty('No expenses recorded','Add a shared cost and choose how the group should split it.','add-expense','Add an expense','wallet'):`<div class="card">${t.expenses.map(e=>`<div class="notification-row"><span class="notice-icon">${icon('wallet',15)}</span><div style="flex:1"><h3>${esc(e.title)} ${e.settled?badge('settled'):''}</h3><p>${esc(e.category)} · paid by ${e.payer_id===state.user.id?'you':'a trip participant'} · split across ${e.participants?.length||0}</p><time>${relativeTime(e.created_at)}</time></div><strong style="font-size:13px">${money(e.amount,e.currency,2)}${e.currency!=='INR'?(e.conversion_state==='converted'?`<div class="small-muted">Approx. ${money(e.base_amount_inr,'INR')} at ${e.exchange_rate_to_inr} INR/${esc(e.currency)}</div>`:'<div class="small-muted" style="color:#a7473e">Needs FX review; excluded from balances</div>'):''}</strong>${!e.settled&&(e.payer_id===state.user.id||t.owner_id===state.user.id)?`<button class="button secondary tiny" data-action="settle-expense" data-trip="${t.id}" data-id="${e.id}">Mark settled</button>`:''}</div>`).join('')}</div>`}<div class="card card-pad" style="margin-top:14px"><div class="section-head"><div><h3 style="margin:0">Settlement records</h3><p class="small-muted">Record a payment arranged outside TripSync.</p></div></div>${settlementRows}<form data-form="settlement-create" style="margin-top:16px"><div class="form-grid"><div class="field"><label for="settlement-from">Paid by</label><select id="settlement-from" name="from_user_id" required>${memberOptions(state.user.id)}</select></div><div class="field"><label for="settlement-to">Paid to</label><select id="settlement-to" name="to_user_id" required>${memberOptions(other?.user_id)}</select></div><div class="field"><label for="settlement-amount">Amount · ₹</label><input id="settlement-amount" name="amount" type="number" min="0.01" step="0.01" required></div><div class="field"><label for="settlement-note">Note</label><input id="settlement-note" name="note" maxlength="300" placeholder="For example, fuel split"></div></div><div class="form-actions"><button class="button small" type="submit" ${other?'':'disabled'}>Record proposed payment</button></div></form></div></div><aside class="card card-pad"><div class="section-head"><h3 style="margin:0">Group balances</h3></div>${balances.length?balances.map(b=>`<div class="balance-row"><span>${esc(b.name)}</span><strong class="${b.net>0?'balance-positive':b.net<0?'balance-negative':''}">${b.net>0?'+':''}${money(b.net)}</strong></div>`).join(''):`<p class="small-muted">Balances will show after the first expense is added.</p>`}<div class="divider"></div><p class="small-muted">Positive means paid more than their share. Negative means their share is still due to the group. Balances and suggested transfers are in INR.</p>${summary.unconverted_expenses?.length?`<div class="callout red" style="margin-top:10px">${icon('shield',14)} ${summary.unconverted_expenses.length} legacy foreign-currency expense(s) lack a saved rate and are excluded from the INR balances. Review those receipts before settling.</div>`:''}${summary.suggested_settlements?.length?`<h4 style="margin:14px 0 7px">Suggested settle-up</h4>${summary.suggested_settlements.map(x=>`<div class="budget-row"><span>${esc(x.from_name)} pays ${esc(x.to_name)}</span><strong>${money(x.amount,'INR')}</strong></div>`).join('')}<p class="small-muted">Greedy netting suggestions; confirm with your group. They are not guaranteed globally minimal.</p>`:''}<div class="callout blue">${icon('shield',14)} Settle payments directly with your group. No money moves through TripSync.</div></aside></div>`;}
 
 async function tripDiscussion(t){const comments=await api(`/trips/${t.id}/discussion`);return `<div class="two-column"><div class="card card-pad"><div class="section-head"><div><h2>Trip discussion</h2><p class="small-muted">A focused place for plan-specific questions and notes.</p></div></div>${comments.length?comments.map(c=>`<div class="review-row"><div class="review-heading"><strong>${esc(c.details?.author||'Trip member')}</strong><span class="small-muted">${relativeTime(c.created_at)}</span></div><p class="review-copy">${esc(c.details?.body||'')}</p></div>`).join(''):`<p class="small-muted">No discussion yet. Add a note to start.</p>`}<form data-form="trip-comment" style="margin-top:15px"><div class="field"><label for="discussion-note">Add a note</label><textarea id="discussion-note" name="body" required maxlength="2000" placeholder="Ask a planning question or share a useful detail…"></textarea><input type="hidden" name="trip_id" value="${t.id}"></div><div class="form-actions"><button class="button" type="submit">Post to trip ${icon('send',13)}</button></div></form></div><aside class="callout blue">${icon('users',14)} This is a trip discussion feed, not a full chat system. New comments notify the other participants.</aside></div>`;}
 
-async function renderGroups(){const groups=await api('/groups');state.groupsData=groups;return `${pageHead('People you travel with','Your groups','Keep reusable circles of friends, family or colleagues. Group membership never confirms someone for a trip.','create-group','Create a group')}<div class="grid group-grid">${groups.length?groups.map(g=>`<article class="card group-card"><div class="section-head"><span class="group-symbol">${icon('users',18)}</span>${badge(g.category)}</div><h3 style="margin:13px 0 5px">${esc(g.name)}</h3><p class="small-muted">${esc(g.description||'A reusable group for shared trips.')}</p><div class="member-stack">${g.members.filter(m=>m.status==='active').slice(0,4).map((m,i)=>avatar(m.name,['green','blue','orange'][i%3])).join('')}${g.active_count>4?`<span class="more">+${g.active_count-4}</span>`:''}</div><div class="progress-row"><span>${g.active_count} active member${g.active_count===1?'':'s'}</span><span>${g.pending_count} invited</span></div><button class="button secondary small" data-action="open-group" data-id="${g.id}" style="width:100%;margin-top:13px">Open group ${icon('arrow',12)}</button></article>`).join(''):empty('Your travel circles start here','Create a group, add people by email and reuse that circle when you start a trip.','create-group','Create your first group','users')}</div><div class="callout blue" style="margin-top:17px">${icon('shield',15)} Contact selection is manual in this browser build. TripSync never uploads your address book.</div>`;}
-async function renderGroupDetail(){if(!state.selectedGroup){go('groups');return '';}const g=await api(`/groups/${state.selectedGroup}`);state.groupData=g;const active=g.members.filter(m=>m.status==='active'),canManage=g.owner_id===state.user.id||g.members.some(m=>m.user_id===state.user.id&&m.role==='admin');return `<button class="link-button" data-page="groups" style="margin-bottom:15px">${icon('back',13)} All groups</button>${pageHead(g.category,g.name,g.description||`${active.length} active members · ${g.trips.length} shared trip plans`,'create-trip','Plan a trip from this group')}<div class="two-column"><div class="grid"><div class="card card-pad"><div class="section-head"><div><h2>Members</h2><p class="small-muted">${active.length} active · ${g.pending_count||0} invitations pending</p></div>${canManage?`<button class="button small" data-action="invite-group" data-id="${g.id}">${icon('plus',13)} Invite contact</button>`:''}</div>${g.members.map((m,i)=>`<div class="member-line"><div class="member-person">${avatar(m.name,['green','blue','orange'][i%3])}<div><div class="member-name">${esc(m.name)} ${m.user_id===g.owner_id?'<span class="small-muted">· creator</span>':''}</div><div class="member-email">${esc(m.email)}</div></div></div><div style="display:flex;align-items:center;gap:6px">${badge(m.status)}${m.status==='active'?badge(m.role):''}${canManage&&m.user_id!==g.owner_id&&m.status==='active'?`<button class="button secondary tiny" data-action="member-role" data-id="${m.id}" data-group="${g.id}" data-role="${m.role==='admin'?'member':'admin'}">${m.role==='admin'?'Remove admin':'Make admin'}</button>`:''}${canManage&&m.user_id!==g.owner_id?`<button class="icon-button" data-action="remove-member" data-id="${m.id}" data-group="${g.id}" title="Remove member">${icon('trash',13)}</button>`:''}</div></div>`).join('')}</div><div class="card card-pad"><div class="section-head"><h2>Shared trip plans</h2><button class="link-button" data-action="create-trip-from-group" data-id="${g.id}">New plan ${icon('arrow',12)}</button></div>${g.trips.length?`<div class="trip-list">${g.trips.map(t=>tripRow(t)).join('')}</div>`:`<p class="small-muted">No trips from this group yet. When you create a trip here, active members become suggested invitees, not confirmed participants.</p>`}</div></div><aside class="card card-pad"><div class="eyebrow">Group activity</div><h3 style="margin:8px 0 15px">A light touch, not another group chat</h3>${g.activity?.length?g.activity.map(a=>`<div class="timeline-row"><div class="timeline-time">${relativeTime(a.created_at)}</div><div><div class="timeline-title">${esc(a.action.replaceAll('.',' '))}</div><div class="timeline-meta">${esc(JSON.stringify(a.details||{}))}</div></div></div>`).join(''):`<p class="small-muted">Invitations, updates and trip decisions will appear here.</p>`}<div class="divider"></div><p class="small-muted">For now, TripSync keeps planning activity and polls together. Full group chat is intentionally not enabled.</p></aside></div>`;}
+async function renderGroups() {
+  const [groups, invitations] = await Promise.all([api('/groups'), api('/groups/invitations')]);
+  state.groupsData = groups;
+  const invites = invitations.length ? `<section class="card card-pad group-invitations" id="group-invitations">
+    <div class="section-head"><h2>Group invitations</h2></div>
+    ${invitations.map(invite => `<div class="section-head"><div><strong>${esc(invite.group)}</strong>
+      <div class="small-muted">Expires ${dateFmt(invite.expires_at)}</div></div>
+      <a class="button small" href="${esc(invite.share_url)}">Review invite ${icon('arrow',13)}</a></div>`).join('')}
+  </section>` : '';
+  return `${pageHead('People you travel with','Your groups','Join your group to chat and see the trip plans members share.','create-group','Create a group')}${invites}
+    <div class="grid group-list">${groups.length ? groups.map(group => `<article class="card group-card">
+      <div class="section-head"><span class="group-symbol">${icon('users',18)}</span>${badge(group.category)}</div>
+      <h3>${esc(group.name)}</h3><p class="small-muted">${esc(group.description || 'A reusable group for shared trips.')}</p>
+      <div class="member-stack">${group.members.filter(m=>m.status==='active').slice(0,4).map((m,i)=>avatar(m.name,['green','blue','orange'][i%3])).join('')}${group.active_count>4?`<span class="more">+${group.active_count-4}</span>`:''}</div>
+      <div class="progress-row"><span>${group.active_count} active</span><span>${group.pending_count} invited</span></div>
+      <button class="button secondary small" data-action="open-group" data-id="${group.id}">Open group ${icon('arrow',12)}</button>
+    </article>`).join('') : empty('Your travel circles start here','Create a group or accept an invitation to plan together.','create-group','Create your first group','users')}</div>
+    <div class="callout blue group-invitations">${icon('shield',15)} Invite contacts by email. TripSync never uploads your address book.</div>`;
+}
 
-async function renderDiscover(){const q=state.destinationQuery||'';let places=await api(`/destinations?q=${encodeURIComponent(q)}&category=${encodeURIComponent(state.destinationFilter)}`);state.destinationResults=places;const categories=['All','Hill station','Beach','Nature','Heritage','Adventure','Waterfront'];return `${pageHead('Go somewhere worth sharing','Find your next place','Explore destinations with community notes, season guidance and an honest planning estimate.','', '')}<div class="toolbar"><div class="search-field">${icon('search',15)}<input id="destination-search" value="${esc(q)}" placeholder="Search places or states" aria-label="Search destinations"></div><select id="destination-category" aria-label="Destination category">${categories.map(c=>`<option ${c===state.destinationFilter?'selected':''}>${c}</option>`).join('')}</select></div><div class="callout blue" style="margin-bottom:16px">${icon('spark',15)} Destination summaries and budget ranges are local sample content. Maps, weather and live travel rates are not connected.</div><div class="destination-grid">${places.map(p=>destinationCard(p)).join('')||empty('No places in this search','Try a broader destination or category.','','','map')}</div>`;}
-function destinationCard(p){return `<article class="destination-card">${cardImage(p.image,p.name)}<div class="place-body"><div class="place-meta"><span>${icon('pin',12)} ${esc(p.state)}</span><span>${p.rating?`${icon('star',12)} ${p.rating} · ${p.reviews_count} reviews`:'New · community rating not yet available'}</span></div><h3 class="place-name">${esc(p.name)}</h3><p class="place-desc">${esc(p.description)}</p><div class="tag-row">${(p.tags||[]).slice(0,3).map(x=>`<span class="tag">${esc(x)}</span>`).join('')}</div><div class="place-footer"><span class="small-muted">${esc(p.best_season)}</span><button class="link-button" data-action="open-destination" data-id="${esc(p.slug)}">Explore ${icon('arrow',12)}</button></div></div></article>`;}
-async function renderDestinationDetail(){if(!state.selectedDestination){go('discover');return '';}const p=await api(`/destinations/${encodeURIComponent(state.selectedDestination)}`);state.destinationData=p;const maps=`https://www.openstreetmap.org/search?query=${encodeURIComponent(`${p.name}, ${p.state}, India}`)}`;return `<button class="link-button" data-page="discover" style="margin-bottom:15px">${icon('back',13)} Destinations</button><div class="detail-layout"><div><div class="detail-image">${imageUrl(p.image)?`<img src="${imageUrl(p.image)}" alt="${esc(p.name)}">`:''}</div><div class="card card-pad" style="margin-top:14px"><div class="section-head"><div><div class="eyebrow">${esc(p.category)} · ${esc(p.state)}</div><h2 style="margin:6px 0">Community notes</h2></div><div><button class="button secondary small" data-action="add-review" data-id="${p.slug}">Write a review</button><button class="link-button" data-action="report" data-entity="destination" data-id="${p.id}" style="margin-left:10px">Report place</button></div></div>${p.reviews?.length?p.reviews.map(r=>`<div class="review-row"><div class="review-heading"><strong>${esc(r.title||'A trip report')}</strong><span><span class="star">${icon('star',12)}</span> ${r.rating}/5 ${r.verified_visit?`<span class="badge">Visited</span>`:''}</span></div><div class="small-muted" style="margin-top:4px">${esc(r.author)} · ${relativeTime(r.created_at)}</div><p class="review-copy">${esc(r.body)}</p></div>`).join(''):`<p class="small-muted">No approved community reviews yet. Share a thoughtful note after your visit.</p>`}</div></div><aside class="grid"><div class="card card-pad"><div class="eyebrow">A feel for the place</div><h1 style="font-size:27px;margin:7px 0">${esc(p.name)}</h1><p class="page-subtitle">${esc(p.description)}</p><div class="divider"></div><div class="budget-row"><span>Best time to visit</span><strong>${esc(p.best_season)}</strong></div><div class="budget-row"><span>Indicative planning range</span><strong>${esc(p.budget_range)}</strong></div><div class="budget-row"><span>Community confidence</span><strong>${p.rating?`${p.rating}/5 · ${p.reviews.length} reviews`:'Early sample'}</strong></div><div class="tag-row">${(p.tags||[]).map(x=>`<span class="tag">${esc(x)}</span>`).join('')}</div><a class="button secondary small" style="width:100%;margin-top:10px" href="${maps}" target="_blank" rel="noopener noreferrer">${icon('pin',13)} Search map provider</a><button class="button small" data-action="save-destination" data-id="${esc(p.slug)}" style="width:100%;margin-top:8px">${icon('heart',13)} Add to a trip</button><p class="small-muted" style="margin:10px 0 0">Map opens OpenStreetMap search. TripSync does not track your location.</p></div><div class="callout blue">${icon('shield',14)} Review content is moderated. A visit badge reflects what a reviewer reported; TripSync does not continuously track location.</div></aside></div>`;}
+function groupMemberRow(group, member, index, isOwner, canInvite) {
+  const isCreator = member.user_id === group.owner_id;
+  const active = member.status === 'active';
+  const canRemove = !isCreator && (isOwner || member.user_id === state.user.id) && ['active','pending'].includes(member.status);
+  return `<div class="member-line group-member-line"><div class="member-person">${avatar(member.name,['green','blue','orange'][index%3])}
+    <div><div class="member-name">${esc(member.name)} ${isCreator ? '<span class="small-muted">(creator)</span>' : ''}</div>
+    ${canInvite || member.user_id === state.user.id ? `<div class="member-email">${esc(member.email)}</div>` : ''}</div></div>
+    <div class="group-member-actions">${badge(member.status)}${active ? badge(member.role) : ''}
+    ${isOwner && member.status === 'pending' ? `<button class="button secondary tiny" data-action="renew-group-invite" data-id="${member.id}" data-group="${group.id}">Renew invite</button>` : ''}
+    ${isOwner && !isCreator && active ? `<button class="button secondary tiny" data-action="member-role" data-id="${member.id}" data-group="${group.id}" data-role="${member.role==='admin'?'member':'admin'}">${member.role==='admin'?'Remove admin':'Make admin'}</button>` : ''}
+    ${canRemove ? `<button class="icon-button" data-action="remove-member" data-id="${member.id}" data-group="${group.id}" aria-label="Remove ${esc(member.name)}" title="Remove member">${icon('trash',13)}</button>` : ''}</div></div>`;
+}
 
-async function renderStays(){const f=state.stayFilter;const params=new URLSearchParams();for(const [k,v]of Object.entries(f))if(v)params.set(k,v);let props=await api(`/properties?${params}`);state.propertyResults=props;return `${pageHead('A good place to land','Stays for the group','Compare published partner listings. Contact a property directly to ask about your dates and final rates.','','')}<form class="toolbar" id="stay-search"><div class="search-field">${icon('search',15)}<input name="destination" value="${esc(f.destination||'')}" placeholder="Destination" aria-label="Search stays by destination"></div><select name="property_type"><option value="">Every property type</option>${['Hotel','Resort','Villa','Homestay','Guest house','Hostel','Apartment','Eco-stay'].map(x=>`<option ${f.property_type===x?'selected':''}>${x}</option>`).join('')}</select><input name="max_price" type="number" min="0" value="${esc(f.max_price||'')}" placeholder="Max ₹ / night" aria-label="Maximum nightly price"><input name="guests" type="number" min="1" max="100" value="${esc(f.guests||'')}" placeholder="Guests" aria-label="Guest count"><label class="checkline" style="white-space:nowrap"><input type="checkbox" name="private_pool" ${f.private_pool?'checked':''}> Private pool</label><button class="button small" type="submit">Search ${icon('search',13)}</button></form><div class="callout blue" style="margin-bottom:16px">${icon('shield',15)} These are sample catalogue listings. No date-specific availability or live quote is supplied. A contact click is an enquiry, not a booking.</div><div class="property-grid">${props.map(propertyCard).join('')||empty('No listings match yet','Clear one of the filters or try another destination.','','','bed')}</div>`;}
-function propertyCard(p){return `<article class="property-card">${cardImage(p.image,p.name)}<div class="place-body"><div class="place-meta"><span>${esc(p.property_type)} · ${esc(p.destination)}</span>${p.partner_verified?`<span class="badge">${icon('shield',10)} Partner verified</span>`:''}</div><h3 class="place-name" style="font-size:15px">${esc(p.name)}</h3><p class="place-desc">${esc(p.description)}</p><div class="tag-row">${(p.amenities||[]).slice(0,4).map(a=>`<span class="tag">${esc(a)}</span>`).join('')}</div><div class="place-footer"><span><strong>${money(p.price_from)}</strong><span class="small-muted"> / starting night</span></span><button class="link-button" data-action="open-property" data-id="${p.id}">Details ${icon('arrow',12)}</button></div>${p.offers?.length?`<p class="small-muted" style="margin:10px 0 0"><span class="badge orange">${esc(p.offers[0].title)}</span></p>`:''}</div></article>`;}
-async function renderPropertyDetail(){if(!state.selectedProperty){go('stays');return '';}const p=await api(`/properties/${state.selectedProperty}`);state.propertyData=p;return `<button class="link-button" data-page="stays" style="margin-bottom:15px">${icon('back',13)} Stay search</button><div class="detail-layout"><div><div class="detail-image">${imageUrl(p.image)?`<img src="${imageUrl(p.image)}" alt="${esc(p.name)}">`:''}</div><div class="card card-pad" style="margin-top:14px"><div class="eyebrow">Partner description</div><h2 style="margin:7px 0 9px">About this stay</h2><p class="page-subtitle">${esc(p.description)}</p><div class="tag-row" style="margin-top:14px">${(p.amenities||[]).map(a=>`<span class="tag">${esc(a)}</span>`).join('')}</div><div class="divider"></div><div class="callout blue">${icon('shield',14)} Sample catalogue listing. Confirm exact dates, occupancy, cancellation terms and final price directly with the property.</div></div></div><aside class="grid"><div class="card card-pad"><div class="place-meta">${esc(p.property_type)} · ${esc(p.destination)}${p.partner_verified?` · ${icon('shield',11)} Verified partner`:''}</div><h1 style="font-size:25px;margin:9px 0">${esc(p.name)}</h1><div class="estimate-big">${money(p.price_from)}<span class="small-muted"> / starting night</span></div><div class="budget-row"><span>Maximum capacity</span><strong>${p.capacity} guests</strong></div><div class="budget-row"><span>Rooms listed</span><strong>${p.rooms}</strong></div><div class="budget-row"><span>Private pool</span><strong>${p.private_pool?'Yes':'No'}</strong></div>${p.offers?.map(o=>`<div class="decision-card"><span class="stat-icon orange">${icon('spark',14)}</span><div><strong>${esc(o.title)}</strong><p>${esc(o.terms||'Check full terms directly with the property.')} · until ${dateFmt(o.valid_until)}</p></div></div>`).join('')||''}<div class="divider"></div><div class="grid" style="grid-template-columns:1fr 1fr"><button class="button small" data-action="contact-property" data-id="${p.id}" data-channel="phone">${icon('phone',13)} Call</button>${p.whatsapp?`<button class="button secondary small" data-action="contact-property" data-id="${p.id}" data-channel="whatsapp">WhatsApp</button>`:''}${p.booking_url?`<button class="button secondary small" style="grid-column:1/-1" data-action="contact-property" data-id="${p.id}" data-channel="website">Visit official website ${icon('arrow',12)}</button>`:''}</div><p class="small-muted" style="margin:12px 0 0">Enquiry only · TripSync does not process bookings or payments.</p></div><button class="button secondary" data-action="save-property" data-id="${p.id}">${icon('heart',14)} Add to a trip shortlist</button></aside></div>`;}
-
-function renderConcierge() {
-  const result = state.aiLastResult;
-  const mfe = window.TripSyncPlacesMFE;
-  const pipeline = result && mfe ? window.TripSyncMFE.renderWithBoundary('places-ai-mfe', () => mfe.renderPipeline(result), state) : '';
-  const dayPlan = result && mfe ? mfe.renderDayPlan(result) : '';
-  const lookingForStays = result?.requirements?.focus === 'stays';
-  const curated = lookingForStays && mfe ? mfe.renderCuratedPlaces(result) : '';
-  const suggestions = state.aiResults || [];
-  return `${pageHead('Trip ideas','AI Place Agents & Concierge','Ask for places that fit your interests, or provide a budget and group size to find suitable stays.')}${pipeline}
-    <div class="ai-shell">
-      <section class="card ai-panel">
-        <div class="ai-panel-head"><span class="ai-orb">${icon('spark',18)}</span><div><h3>Multi-Agent Place Recommender</h3><p>Discover, rank, and plan with sourced place records.</p></div></div>
-        <div class="chat-area" id="chat-area">${state.aiTurns.length ? state.aiTurns.map(t => `<div class="chat-bubble ${t.role==='user'?'user':''}">${esc(t.text)}</div>`).join('') : '<div class="chat-bubble">Tell me what you enjoy and where you might go. I will look for the best matches in the catalogue.</div>'}</div>
-        <div class="prompt-chips">
-          <button class="chip-button" data-action="prompt" data-prompt="Find a private pool villa in Munnar for 6 people under &#8377;8,000 per night">Private pool &middot; Munnar</button>
-          <button class="chip-button" data-action="prompt" data-prompt="Suggest waterfalls and forest trails near Munnar">Waterfalls &middot; Munnar</button>
-          <button class="chip-button" data-action="prompt" data-prompt="Recommend places for a coffee tasting and plantation walk in Coorg">Coffee tasting &middot; Coorg</button>
-        </div>
-        <form class="chat-form" data-form="concierge"><textarea name="message" id="ai-message" required maxlength="1500" placeholder="Ask for places, activities, or stays" aria-label="Ask the travel assistant"></textarea><button type="submit" class="button" aria-label="Send to concierge">${icon('send',15)}</button></form>
-        <p class="small-muted" style="margin:8px 16px">Enter sends your message; Shift+Enter adds a line.</p>
-        ${result?.provider ? `<p class="small-muted" style="margin:8px 16px">Response: ${esc(result.provider)}</p>` : ''}${dayPlan}
-      </section>
+async function renderGroupDetail() {
+  if (!state.selectedGroup) { go('groups'); return ''; }
+  const group = await api(`/groups/${state.selectedGroup}`);
+  state.groupData = group;
+  const active = group.members.filter(member => member.status === 'active');
+  const isOwner = group.owner_id === state.user.id;
+  const membership = active.find(member => member.user_id === state.user.id);
+  const canInvite = isOwner || membership?.role === 'admin';
+  const canChat = isOwner || Boolean(membership);
+  const chat = canChat ? await api(`/groups/${group.id}/chat`) : null;
+  return `<button class="link-button group-back" data-page="groups">${icon('back',13)} All groups</button>
+    ${pageHead(group.category,group.name,group.description || `${active.length} active members`,canChat?'create-trip':'','Plan a trip from this group')}
+    <div class="two-column group-workspace">
+      ${chat ? groupChatPanel(group, chat) : '<div class="callout blue">The planning chat is only visible to active group members.</div>'}
       <aside class="grid">
-        <div class="card card-pad">
-          <div class="eyebrow">Ranked recommendations</div><h3 style="margin:7px 0 12px">${lookingForStays ? 'Matching stays' : 'Places to try'}</h3>
-          ${result?.scoring_provider ? `<p class="small-muted" style="margin-bottom:12px"><strong>Ranked by ${esc(result.scoring_provider)}.</strong> Scores compare fit, not ratings or availability.</p>` : ''}
-          <div id="ai-results">${suggestions.length ? aiResultCards(suggestions) : `<p class="small-muted">${result ? 'No matching catalogue records for this request.' : 'Ask for places or stays to see your matches.'}</p>`}</div>
-        </div>${curated}
-        <div class="callout blue">${icon('shield',15)} The local model ranks saved records on this server. If an external AI provider is configured for explanations, it receives your current prompt and relevant place facts. Confirm business hours, prices and availability before travelling.</div>
-        <p class="small-muted">Place data: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors (ODbL)</a> &middot; <a href="https://opentripmap.io/" target="_blank" rel="noopener noreferrer">OpenTripMap</a>.</p>
+        <section class="card card-pad"><div class="section-head"><div><h2>Members</h2><p class="small-muted">${active.length} active / ${group.members.filter(m=>m.status==='pending').length} invited</p></div>
+          ${canInvite?`<button class="button small" data-action="invite-group" data-id="${group.id}">${icon('plus',13)} Invite contact</button>`:''}</div>
+          ${group.members.map((member, index) => groupMemberRow(group, member, index, isOwner, canInvite)).join('')}
+        </section>
+        <section class="card card-pad"><div class="section-head"><h2>Your linked trips</h2></div>
+          ${group.trips.length ? group.trips.map(trip => `<div class="result-card"><h3>${esc(trip.name)}</h3><p>${esc(trip.destination || 'Destination open')} / ${dateFmt(trip.start_date)}</p>
+            <button class="link-button" data-action="open-trip" data-id="${trip.id}">${trip.workspace_access?'Open trip':'View invitation'} ${icon('arrow',12)}</button></div>`).join('') : '<p class="small-muted">Trip plans shared with the whole group appear in the chat. Private trips require a separate invitation.</p>'}
+        </section>
+        ${group.activity?.length ? `<details class="card card-pad group-activity"><summary>Group activity</summary>
+          ${group.activity.map(entry=>`<div class="timeline-row"><time class="timeline-time">${relativeTime(entry.created_at)}</time><span>${esc(entry.action.replaceAll('.',' ').replaceAll('_',' '))}</span></div>`).join('')}
+        </details>` : ''}
       </aside>
     </div>`;
 }
 
-function aiResultCards(results) {
-  const mfe = window.TripSyncPlacesMFE;
-  return results.map(p => {
-    const kind = p.recommendation_type || (p.slug ? 'destination' : 'property');
-    const id = p.slug || p.id;
-    const region = p.destination || p.state;
-    const canSave = ['attraction','destination','property'].includes(kind);
-    return `<article class="result-card">
-      <h4>${esc(p.name)}${region && region !== p.name ? ` &middot; ${esc(region)}` : ''}</h4>
-      ${mfe?.renderScoreBadge(p) || (!Number.isFinite(p.match_score) ? '<p class="small-muted">Not enough evidence to score</p>' : '')}
-      <p>${(p.match_reasons || []).map(esc).join(' &middot; ')}</p>
-      ${p.season_advisory ? `<div class="small-muted">${esc(p.season_advisory)}</div>` : ''}
-      ${p.description ? `<div class="small-muted">${esc(p.description)}</div>` : ''}
-      ${p.estimate ? `<div class="small-muted" style="margin-top:7px">Indicative ${esc(p.estimate.days)}-day sample range: ${money(p.estimate.per_person.low)}&ndash;${money(p.estimate.per_person.high)} / person</div>` : ''}
-      ${p.source ? `<div class="small-muted" style="margin-top:7px">Source: ${esc(p.source)}${p.source_url?.startsWith('https://') ? ` &middot; <a href="${esc(p.source_url)}" target="_blank" rel="noopener noreferrer">Open source</a>` : ''}</div>` : ''}
-      ${canSave ? `<button class="link-button" data-action="save-ai-result" data-id="${esc(id)}" data-type="${esc(kind)}" style="margin-top:8px">${icon('heart',12)} Save to a trip</button>` : ''}
-    </article>`;
-  }).join('');
+function groupPlanCard(plan) {
+  const dates = plan.start_date || plan.end_date ? [plan.start_date,plan.end_date].filter(Boolean).map(date=>dateFmt(date)).join(' to ') : 'Dates flexible';
+  return `<div class="result-card group-plan-card"><div class="eyebrow">Shared plan snapshot</div>
+    <div class="section-head"><h3>${esc(plan.name)}</h3>${badge(plan.status)}</div>
+    <p>${esc(plan.destination || 'Destination open')} / ${dates}</p>
+    ${plan.departure ? `<p>Departing from ${esc(plan.departure)}</p>` : ''}
+    <p>Stay: ${esc(plan.accommodation || 'Any')}${plan.budget_pp ? ` / Estimated ${money(plan.budget_pp)} per person` : ''}</p>
+    ${plan.description ? `<p class="group-message-body">${esc(plan.description)}</p>` : ''}
+    <h4>Itinerary</h4>
+    ${plan.itinerary.length ? `<ul>${plan.itinerary.map(item => `<li><strong>Day ${esc(item.day)}${item.time ? ` at ${esc(item.time)}` : ''}:</strong> ${esc(item.title)}${item.location ? ` (${esc(item.location)})` : ''}</li>`).join('')}</ul>` : '<p>No activities have been added yet.</p>'}
+  </div>`;
 }
+
+function groupChatMessages(chat) {
+  const messages = chat.older_plan ? [chat.older_plan, ...chat.messages] : chat.messages;
+  if (!messages.length) return '<p class="small-muted">No messages yet. Start planning together here.</p>';
+  return messages.map(message => `<article class="group-chat-message${message.author_id===state.user.id?' own':''}">
+    <div class="group-message-meta"><strong>${esc(message.author_name)}</strong><time datetime="${esc(message.created_at)}">${dateFmt(message.created_at,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}</time></div>
+    ${message.body ? `<p class="group-message-body">${esc(message.body)}</p>` : ''}
+    ${message.plan ? groupPlanCard(message.plan) : ''}</article>`).join('');
+}
+
+function groupChatPanel(group, chat) {
+  const trips = group.trips.filter(trip => trip.owner_id === state.user.id);
+  return `<section class="card card-pad group-chat-panel" data-group-chat="${group.id}">
+    <div class="section-head"><h2>Group planning chat</h2><span class="stat-icon blue">${icon('users',17)}</span></div>
+    <p class="page-subtitle">Discuss ideas with everyone who has joined this group.</p>
+    <div class="chat-area group-chat-feed" id="group-chat-feed" role="log" aria-label="Group planning messages" tabindex="0" data-last-message="${chat.messages.at(-1)?.id || 0}">${groupChatMessages(chat)}</div>
+    <form class="chat-form group-chat-form" data-form="group-chat">
+      <label class="screen-reader" for="group-message">Message to the group</label>
+      <textarea id="group-message" name="body" required maxlength="2000" placeholder="Share an idea or ask a question"></textarea>
+      <button class="button" type="submit">Send ${icon('send',15)}</button>
+    </form>
+    ${trips.length ? `<form class="group-plan-form" data-form="group-share-plan">
+      <div class="field"><label for="group-trip">Share a trip plan</label><select id="group-trip" name="trip_id" required>
+        <option value="">Choose a trip you organise</option>${trips.map(trip=>`<option value="${trip.id}">${esc(trip.name)}</option>`).join('')}
+      </select></div><button class="button secondary" type="submit">Post itinerary</button>
+      <p class="small-muted">Posts a snapshot of the itinerary and main planning details to all group members. Private files and expenses stay in the trip.</p>
+    </form>` : ''}
+    <p class="small-muted group-chat-status" id="group-chat-status" role="status"></p>
+  </section>`;
+}
+
+function stopGroupChatPoll() {
+  if (!groupChatPoll) return;
+  clearInterval(groupChatPoll.timer);
+  groupChatPoll.controller.abort();
+  groupChatPoll = null;
+}
+
+function startGroupChatPoll() {
+  const feed = $('#group-chat-feed');
+  if (!feed) return;
+  feed.scrollTop = feed.scrollHeight;
+  const controller = new AbortController();
+  const groupId = state.selectedGroup;
+  const timer = setInterval(() => {
+    if (!document.hidden) refreshGroupChat(groupId);
+  }, 4000);
+  groupChatPoll = {controller, timer, groupId, pending:0};
+}
+
+async function refreshGroupChat(groupId, scrollToLatest=false) {
+  const poll = groupChatPoll;
+  if (!poll || poll.groupId !== groupId) return;
+  if (poll.pending && !scrollToLatest) return;
+  const feed = $('#group-chat-feed');
+  const status = $('#group-chat-status');
+  poll.pending++;
+  try {
+    const chat = await api(`/groups/${groupId}/chat`,{signal:poll.controller.signal});
+    if (groupChatPoll !== poll) return;
+    const lastId = chat.messages.at(-1)?.id || 0;
+    if (lastId > Number(feed.dataset.lastMessage)) {
+      const scrollTop = feed.scrollTop;
+      const nearLatest = feed.scrollHeight - feed.clientHeight - scrollTop < 48;
+      feed.innerHTML = groupChatMessages(chat);
+      feed.dataset.lastMessage = lastId;
+      feed.scrollTop = nearLatest || scrollToLatest ? feed.scrollHeight : scrollTop;
+    } else if (scrollToLatest) {
+      feed.scrollTop = feed.scrollHeight;
+    }
+    status.textContent = '';
+  } catch (error) {
+    if (groupChatPoll !== poll) return;
+    if (error.status === 403 || error.status === 404) {
+      stopGroupChatPoll();
+      feed.closest('.group-chat-panel').innerHTML = '<p class="small-muted">You no longer have access to this group chat.</p>';
+    } else {
+      status.textContent = 'Could not refresh. Retrying while this chat is open.';
+    }
+  } finally {
+    poll.pending--;
+  }
+}
+
+async function renderDiscover(){const q=state.destinationQuery||'';let places=await api(`/destinations?q=${encodeURIComponent(q)}&category=${encodeURIComponent(state.destinationFilter)}`);state.destinationResults=places;const categories=['All','Hill station','Beach','Nature','Heritage','Adventure','Waterfront'];return `${pageHead('Go somewhere worth sharing','Find your next place','Explore destinations with community notes, season guidance and an honest planning estimate.','', '')}<div class="toolbar"><div class="search-field">${icon('search',15)}<input id="destination-search" value="${esc(q)}" placeholder="Search places or states" aria-label="Search destinations"></div><select id="destination-category" aria-label="Destination category">${categories.map(c=>`<option ${c===state.destinationFilter?'selected':''}>${c}</option>`).join('')}</select></div><div class="callout blue" style="margin-bottom:16px">${icon('spark',15)} Destination summaries and budget ranges are local sample content. Maps, weather and live travel rates are not connected.</div><div class="destination-grid">${places.map(p=>destinationCard(p)).join('')||empty('No places in this search','Try a broader destination or category.','','','map')}</div>`;}
+function destinationCard(p){return `<article class="destination-card">${cardImage(p.image,p.name)}<div class="place-body"><div class="place-meta"><span>${icon('pin',12)} ${esc(p.state)}</span><span>${p.rating?`${icon('star',12)} ${p.rating} · ${p.reviews_count} reviews`:'New · community rating not yet available'}</span></div><h3 class="place-name">${esc(p.name)}</h3><p class="place-desc">${esc(p.description)}</p><div class="tag-row">${(p.tags||[]).slice(0,3).map(x=>`<span class="tag">${esc(x)}</span>`).join('')}</div><div class="place-footer"><span class="small-muted">${esc(p.best_season)}</span><button class="link-button" data-action="open-destination" data-id="${esc(p.slug)}">Explore ${icon('arrow',12)}</button></div></div></article>`;}
+async function renderDestinationDetail(){if(!state.selectedDestination){go('discover');return '';}const p=await api(`/destinations/${encodeURIComponent(state.selectedDestination)}`);state.destinationData=p;const maps=`https://www.openstreetmap.org/search?query=${encodeURIComponent(`${p.name}, ${p.state}, India}`)}`;return `<button class="link-button" data-page="discover" style="margin-bottom:15px">${icon('back',13)} Destinations</button><div class="detail-layout"><div><div class="detail-image">${imageUrl(p.image)?`<img src="${imageUrl(p.image)}" alt="${esc(p.name)}">`:''}</div><div class="card card-pad" style="margin-top:14px"><div class="section-head"><div><div class="eyebrow">${esc(p.category)} · ${esc(p.state)}</div><h2 id="destination-reviews" style="margin:6px 0">Community notes</h2></div><div><button class="button secondary small" data-action="add-review" data-id="${p.slug}">Write a review</button><button class="link-button" data-action="report" data-entity="destination" data-id="${p.id}" style="margin-left:10px">Report place</button></div></div>${p.reviews?.length?p.reviews.map(r=>`<div class="review-row"><div class="review-heading"><strong>${esc(r.title||'A trip report')}</strong><span><span class="star">${icon('star',12)}</span> ${r.rating}/5 ${r.verified_visit?`<span class="badge">Visited</span>`:''}</span></div><div class="small-muted" style="margin-top:4px">${esc(r.author)} · ${relativeTime(r.created_at)}</div><p class="review-copy">${esc(r.body)}</p></div>`).join(''):`<p class="small-muted">No approved community reviews yet. Share a thoughtful note after your visit.</p>`}</div></div><aside class="grid"><div class="card card-pad"><div class="eyebrow">A feel for the place</div><h1 style="font-size:27px;margin:7px 0">${esc(p.name)}</h1><p class="page-subtitle">${esc(p.description)}</p><div class="divider"></div><div class="budget-row"><span>Best time to visit</span><strong>${esc(p.best_season)}</strong></div><div class="budget-row"><span>Indicative planning range</span><strong>${esc(p.budget_range)}</strong></div><div class="budget-row"><span>Community confidence</span><strong>${p.rating?`${p.rating}/5 · ${p.reviews.length} reviews`:'Early sample'}</strong></div><div class="tag-row">${(p.tags||[]).map(x=>`<span class="tag">${esc(x)}</span>`).join('')}</div><a class="button secondary small" style="width:100%;margin-top:10px" href="${maps}" target="_blank" rel="noopener noreferrer">${icon('pin',13)} Search map provider</a><button class="button small" data-action="save-destination" data-id="${esc(p.slug)}" style="width:100%;margin-top:8px">${icon('heart',13)} Add to a trip</button><p class="small-muted" style="margin:10px 0 0">Map opens OpenStreetMap search. TripSync does not track your location.</p></div><div class="callout blue">${icon('shield',14)} Review content is moderated. A visit badge reflects what a reviewer reported; TripSync does not continuously track location.</div></aside></div>`;}
+
+async function renderStays(){const f=state.stayFilter;const params=new URLSearchParams();for(const [k,v]of Object.entries(f))if(v)params.set(k,v);let props=await api(`/properties?${params}`);state.propertyResults=props;return `${pageHead('A good place to land','Stays for the group','Compare published partner listings. Contact a property directly to ask about your dates and final rates.','','')}<form class="toolbar" id="stay-search" data-form="stay-search"><div class="search-field">${icon('search',15)}<input name="destination" value="${esc(f.destination||'')}" placeholder="Destination" aria-label="Search stays by destination"></div><select name="property_type"><option value="">Every property type</option>${['Hotel','Resort','Villa','Homestay','Guest house','Hostel','Apartment','Eco-stay'].map(x=>`<option ${f.property_type===x?'selected':''}>${x}</option>`).join('')}</select><input name="max_price" type="number" min="0" value="${esc(f.max_price||'')}" placeholder="Max ₹ / night" aria-label="Maximum nightly price"><input name="guests" type="number" min="1" max="100" value="${esc(f.guests||'')}" placeholder="Guests" aria-label="Guest count"><label class="checkline" style="white-space:nowrap"><input type="checkbox" name="private_pool" ${f.private_pool?'checked':''}> Private pool</label><button class="button small" type="submit">Search ${icon('search',13)}</button></form><div class="callout blue" style="margin-bottom:16px">${icon('shield',15)} These are sample catalogue listings. No date-specific availability or live quote is supplied. A contact click is an enquiry, not a booking.</div><div class="property-grid">${props.map(propertyCard).join('')||empty('No listings match yet','Clear one of the filters or try another destination.','','','bed')}</div>`;}
+function propertyCard(p){return `<article class="property-card">${cardImage(p.image,p.name)}<div class="place-body"><div class="place-meta"><span>${esc(p.property_type)} · ${esc(p.destination)}</span>${p.partner_verified?`<span class="badge">${icon('shield',10)} Partner verified</span>`:''}</div><h3 class="place-name" style="font-size:15px">${esc(p.name)}</h3><p class="place-desc">${esc(p.description)}</p><div class="tag-row">${(p.amenities||[]).slice(0,4).map(a=>`<span class="tag">${esc(a)}</span>`).join('')}</div><div class="place-footer"><span><strong>${money(p.price_from)}</strong><span class="small-muted"> / starting night</span></span><button class="link-button" data-action="open-property" data-id="${p.id}">Details ${icon('arrow',12)}</button></div>${p.offers?.length?`<p class="small-muted" style="margin:10px 0 0"><span class="badge orange">${esc(p.offers[0].title)}</span></p>`:''}</div></article>`;}
+async function renderPropertyDetail(){if(!state.selectedProperty){go('stays');return '';}const p=await api(`/properties/${state.selectedProperty}`);state.propertyData=p;return `<button class="link-button" data-page="stays" style="margin-bottom:15px">${icon('back',13)} Stay search</button><div class="detail-layout"><div><div class="detail-image">${imageUrl(p.image)?`<img src="${imageUrl(p.image)}" alt="${esc(p.name)}">`:''}</div><div class="card card-pad" style="margin-top:14px"><div class="eyebrow">Partner description</div><h2 style="margin:7px 0 9px">About this stay</h2><p class="page-subtitle">${esc(p.description)}</p><div class="tag-row" style="margin-top:14px">${(p.amenities||[]).map(a=>`<span class="tag">${esc(a)}</span>`).join('')}</div><div class="divider"></div><div class="callout blue">${icon('shield',14)} Sample catalogue listing. Confirm exact dates, occupancy, cancellation terms and final price directly with the property.</div></div></div><aside class="grid"><div class="card card-pad"><div class="place-meta">${esc(p.property_type)} · ${esc(p.destination)}${p.partner_verified?` · ${icon('shield',11)} Verified partner`:''}</div><h1 style="font-size:25px;margin:9px 0">${esc(p.name)}</h1><div class="estimate-big">${money(p.price_from)}<span class="small-muted"> / starting night</span></div><div class="budget-row"><span>Maximum capacity</span><strong>${p.capacity} guests</strong></div><div class="budget-row"><span>Rooms listed</span><strong>${p.rooms}</strong></div><div class="budget-row"><span>Private pool</span><strong>${p.private_pool?'Yes':'No'}</strong></div>${p.offers?.map(o=>`<div class="decision-card"><span class="stat-icon orange">${icon('spark',14)}</span><div><strong>${esc(o.title)}</strong><p>${esc(o.terms||'Check full terms directly with the property.')} · until ${dateFmt(o.valid_until)}</p></div></div>`).join('')||''}<div class="divider"></div><div class="grid" style="grid-template-columns:1fr 1fr"><button class="button small" data-action="contact-property" data-id="${p.id}" data-channel="phone">${icon('phone',13)} Call</button>${p.whatsapp?`<button class="button secondary small" data-action="contact-property" data-id="${p.id}" data-channel="whatsapp">WhatsApp</button>`:''}${p.booking_url?`<button class="button secondary small" style="grid-column:1/-1" data-action="contact-property" data-id="${p.id}" data-channel="website">Visit official website ${icon('arrow',12)}</button>`:''}</div><p class="small-muted" style="margin:12px 0 0">Enquiry only · TripSync does not process bookings or payments.</p></div><button class="button secondary" data-action="save-property" data-id="${p.id}">${icon('heart',14)} Add to a trip shortlist</button></aside></div>`;}
+
+function renderConcierge() {
+  const mfe = window.TripSyncPlacesMFE;
+  const result = state.aiLastResult;
+  const pipelineHtml = result && mfe && window.TripSyncMFE
+    ? window.TripSyncMFE.renderWithBoundary('places-ai-mfe', () => mfe.renderPipeline(result), state)
+    : '';
+  const prompts = [
+    ['Private pool · Munnar', 'Find a private pool villa in Munnar for 6 people under ₹8,000 per night'],
+    ['3 days · Tea and hiking', 'Suggest a three-day trip in January for two people interested in tea and hiking'],
+    ['Coorg · 4 friends', 'Recommend nature and coffee places in Coorg for 4 friends in November'],
+  ];
+  return `${pageHead('Trip planner',AI_PLANNER_TITLE,'Find places your group will love and turn those ideas into a day-by-day plan.')}
+    <div class="two-column ai-workspace">
+      <div>
+        <section class="card card-pad">
+          <div class="section-head"><h2>Tell us about your trip</h2><span class="stat-icon blue">${icon('spark',18)}</span></div>
+          <div class="chat-area" id="chat-area">${state.aiTurns.length
+            ? state.aiTurns.map(t=>`<div class="chat-bubble ${t.role==='user'?'user':''}">${esc(t.text)}</div>`).join('')
+            : '<div class="chat-bubble">Where are you thinking of going? Share your group size, trip length, budget and interests so we can find ideas that fit.</div>'}
+          </div>
+          <div class="prompt-chips">${prompts.map(([label,prompt])=>`<button type="button" class="button secondary small" data-action="prompt" data-prompt="${esc(prompt)}">${esc(label)}</button>`).join('')}</div>
+          <form class="chat-form" data-form="concierge">
+            <textarea name="message" id="ai-message" required maxlength="1500" placeholder="Describe the trip you have in mind…" aria-label="Describe your trip" aria-describedby="ai-helper"></textarea>
+            <button type="submit" class="button">Send ${icon('send',15)}</button>
+          </form>
+          <p class="small-muted ai-helper" id="ai-helper">Avoid sensitive details. TripSync saves your messages. Enter sends; Shift+Enter adds a line.</p>
+        </section>
+        ${result && mfe ? mfe.renderDayPlan(result) : ''}
+      </div>
+      <aside>
+        <section class="card card-pad">
+          <div class="eyebrow">Matched to your group</div>
+          <h2>Recommended places</h2>
+          <div id="ai-results">${state.aiResults?.length
+            ? aiResultCards(state.aiResults)
+            : '<p class="small-muted">Send a trip idea to see suggestions, why they fit, and where the information came from.</p>'}
+          </div>
+        </section>
+        ${result && mfe ? mfe.renderCuratedPlaces(result,icon) : ''}
+        <details class="card card-pad ai-notes">
+          <summary>Privacy and place sources</summary>
+          <p>Skip sensitive personal details. TripSync saves your runs. If an external AI provider is configured, it receives your current prompt, trip constraints, and place facts, without your account details or earlier chat turns. Without one, TripSync uses saved places and local scoring.</p>
+          ${state.aiProvider ? `<p>Last response: ${esc(state.aiProvider)}</p>` : ''}
+          <p>Place data: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors (ODbL)</a> · <a href="https://opentripmap.io/" target="_blank" rel="noopener noreferrer">OpenTripMap</a>.</p>
+        </details>
+      </aside>
+    </div>
+    ${pipelineHtml ? `<details class="ai-notes"><summary>How these picks were made</summary>${pipelineHtml}</details>` : ''}`;
+}
+function aiResultCards(results){const mfe=window.TripSyncPlacesMFE;return results.map(p=>{const kind=p.recommendation_type||(p.slug?'destination':'property');const id=kind==='attraction'?p.id:(p.slug||p.id);return `<article class="result-card"><h4>${esc(p.name)} · ${esc(p.state||p.destination||'')}</h4>${mfe?mfe.renderScoreBadge(p):''}<p>${esc((p.match_reasons||[]).join(' · '))}</p>${p.season_advisory?`<div class="small-muted">${esc(p.season_advisory)}</div>`:''}${p.description?`<div class="small-muted">${esc(p.description)}</div>`:''}${p.estimate?`<div class="small-muted" style="margin-top:7px">Indicative ${p.estimate.days}-day sample range: ${money(p.estimate.per_person.low)}–${money(p.estimate.per_person.high)} / person</div>`:''}${p.source?`<div class="small-muted" style="margin-top:7px">Source: ${esc(p.source)}${p.source_url?.startsWith('https://')?` · <a href="${esc(p.source_url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:''}</div>`:''}<button class="link-button" data-action="save-ai-result" data-id="${esc(id)}" data-type="${esc(kind)}" style="margin-top:8px">${icon('heart',12)} Save to a trip</button></article>`}).join('');}
 async function renderObservability(){const [obs,eventsData,nosqlData,manifest]=await Promise.all([api('/system/observability'),api('/system/events?limit=15'),api('/system/nosql'),window.TripSyncMFE?window.TripSyncMFE.loadManifest():Promise.resolve({remotes:[]})]);const remotes=window.TripSyncMFE?window.TripSyncMFE.listRemotes():[];const body=window.TripSyncMFE?window.TripSyncMFE.renderWithBoundary('ops-observability-mfe',null,{obs,eventsData,nosqlData,manifest,remotes,icon}):'<div class="callout red">Observability MFE not loaded.</div>';return `${pageHead('Platform Architecture & SRE MFE','System, Cache, NoSQL & CDC Stream','Inspect live cache hit rates, polyglot SQL+NoSQL documents, real-time CDC/Kafka outbox events, GraphQL BFF, and alerting rules.','','')}${body}`;}
 
 function renderBudget(){return `${pageHead('Know the shape of the spend','Budget intelligence','Plan a range before the group commits. Replace the sample starting values with quotes you have received.','','')}<div class="two-column"><form class="card card-pad" data-form="budget"><div class="eyebrow">Trip inputs</div><h2 style="margin:7px 0 17px">Estimate a shared budget</h2><div class="form-grid"><div class="field"><label>Destination</label><select name="destination">${['Munnar','South Goa','Coorg','Jaipur','Meghalaya','Alappuzha'].map(x=>`<option>${x}</option>`).join('')}</select></div><div class="field"><label>Travel month</label><select name="month">${['January','February','March','April','May','June','July','August','September','October','November','December'].map(x=>`<option>${x}</option>`).join('')}</select></div><div class="field"><label>Trip length (days)</label><input type="number" name="days" min="1" max="30" value="3" required></div><div class="field"><label>Group size</label><input type="number" name="group_size" min="1" max="100" value="4" required></div><div class="field"><label>Travel style</label><select name="transport_mode"><option value="mixed">Mixed or not sure</option><option value="road">Road</option><option value="train">Train</option><option value="flight">Flight</option></select></div><div class="field"><label>Transport per person · ₹</label><input type="number" name="transport_per_person" min="0" placeholder="Use sample starting value"></div><div class="field"><label>Stay per night for group · ₹</label><input type="number" name="stay_per_night_group" min="0" placeholder="Use sample starting value"></div><div class="field"><label>Food per person per day · ₹</label><input type="number" name="food_per_person_day" min="0" placeholder="Use sample starting value"></div><div class="field full"><label>Activities per person per day · ₹</label><input type="number" name="activities_per_person_day" min="0" placeholder="Use sample starting value"></div></div><div class="form-actions"><button type="submit" class="button">Calculate range ${icon('arrow',13)}</button></div></form><aside class="grid"><div class="card card-pad" id="budget-output">${state.budgetResult?budgetOutput(state.budgetResult):`<div class="eyebrow">Planning range</div><h2 style="margin:7px 0 13px">Your estimate will appear here</h2><p class="small-muted">The range includes transport, shared accommodation, food and activities. It is not a quote or a prediction of current market prices.</p>`}</div><div class="card card-pad"><div class="section-head"><div><div class="eyebrow">Destination comparison</div><h3 style="margin:7px 0 0">Same trip, different place</h3></div></div><form data-form="compare" class="grid"><div class="field"><label>Destinations (choose 2–5)</label><select name="destinations" multiple size="5">${['Munnar','South Goa','Coorg','Jaipur','Meghalaya','Alappuzha'].map(x=>`<option>${x}</option>`).join('')}</select><small>Use Ctrl or Command to select several.</small></div><div class="form-grid"><div class="field"><label>Days</label><input name="days" type="number" min="1" max="30" value="3"></div><div class="field"><label>People</label><input name="group_size" type="number" min="1" max="100" value="4"></div></div><div class="field"><label>Month</label><select name="month">${['January','February','March','April','May','June','July','August','September','October','November','December'].map(x=>`<option>${x}</option>`).join('')}</select></div><button class="button secondary small" type="submit">Compare ranges ${icon('arrow',12)}</button></form><div id="compare-output" style="margin-top:12px">${state.compareResult?compareOutput(state.compareResult):''}</div></div></aside></div><div class="callout blue" style="margin-top:16px">${icon('shield',15)} The starting references are illustrative local sample values, adjusted by a coarse seasonal index. No live fares, hotel quotes, or weather are connected to these budget estimates.</div>`;}
@@ -575,11 +714,48 @@ async function renderDocuments(){
   const rows=docs.map(d=>`<tr><td><div class="table-primary">${icon('file',13)} ${esc(d.filename)}</div><div class="small-muted">${esc(d.media_type)}</div></td><td>${(d.size/1024).toFixed(0)} KB</td><td>${d.shared_with_trip?`Shared with ${esc(d.trip_name||'Trip')}`:'Private to you'}</td><td>${dateFmt(d.created_at)}</td><td class="table-actions"><button class="button secondary tiny" data-action="${offlineIds.has(String(d.id))?'open-offline':'save-offline'}" data-id="${d.id}" data-filename="${esc(d.filename)}">${offlineIds.has(String(d.id))?'Open offline':'Save encrypted offline'}</button><button class="button secondary tiny" data-action="download-doc" data-id="${d.id}" data-filename="${esc(d.filename)}">Download</button>${d.can_delete?`<button class="button danger-soft tiny" data-action="delete-doc" data-id="${d.id}">Delete</button>`:''}</td></tr>`).join('');
   return `${pageHead('Keep the essentials together','Trip document vault','Keep private files in your account or deliberately share tickets and vouchers with accepted members of a trip.','','')}<div class="two-column"><div class="card card-pad"><div class="section-head"><h2>Documents you can access</h2><span class="badge gray">Private + shared trips</span></div>${docs.length?`<div class="table-wrap"><table><thead><tr><th>File</th><th>Size</th><th>Access</th><th>Added</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`:empty('No documents stored','Upload a private file or attach a document to a trip so its participating members can access it.','','','file')}<p class="small-muted" style="margin-top:12px"><a class="link-button" href="/offline.html">Open offline vault on this device</a></p></div><aside class="card card-pad"><div class="eyebrow">Safe sharing</div><h3 style="margin:7px 0 15px">Add a document</h3><form data-form="document" class="grid"><div class="field"><label>Choose a file</label><input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp" required><small>PDF, JPEG, PNG or WebP - up to 10 MB. File signature is checked.</small></div><div class="field"><label>Attach to a trip (optional)</label><select name="trip_id"><option value="">Personal - only you can access</option>${trips.map(t=>`<option value="${t.id}">${esc(t.name)}${t.destination?`, ${esc(t.destination)}`:''}</option>`).join('')}</select></div><label class="checkline"><input type="checkbox" name="confirm_shared"> If I choose a trip, I understand its participating members can view and download this copy.</label><button class="button" type="submit">${icon('upload',14)} Upload safely</button></form><div class="divider"></div><div class="callout blue">Trip sharing is limited to the organiser and members who accepted or marked themselves interested/maybe. Each member must save their own encrypted offline copy. The uploader controls server deletion, but downloaded copies cannot be recalled. Server copies are encrypted at rest and device-offline copies use your passphrase, but ClamAV and private object storage depend on server configuration; use synthetic files in the demo.</div></aside></div>`;
 }
-async function renderNotifications(){const items=await api('/notifications');return `${pageHead('Stay in the loop','Notifications','Updates for group invitations, trip responses and moderation actions. Notifications refresh in this browser every 45 seconds.','read-all','Mark all read')}<div class="card">${items.length?items.map(n=>`<article class="notification-row ${n.read?'':'unread'}"><span class="notice-icon">${icon(n.kind==='trip'?'plane':n.kind==='group'?'users':n.kind==='partner'?'building':'bell',15)}</span><div style="flex:1"><h3>${esc(n.title)}</h3><p>${esc(n.body)}</p><time>${relativeTime(n.created_at)}</time></div>${n.read?'<span class="badge gray">Read</span>':`<button class="button secondary tiny" data-action="mark-read" data-id="${n.id}">Mark read</button>`}</article>`).join(''):`<div style="padding:25px">${empty('Nothing new right now','When a group member responds, an invitation arrives or a listing is moderated, it will show here.','','','bell')}</div>`}</div>`;}
+function notificationLink(link) {
+  if(typeof link!=='string'||!/^\/[a-zA-Z0-9_/#-]+$/.test(link))return null;
+  const url=new URL(link,location.origin);
+  return url.origin===location.origin && appRoute(url.pathname) ? url : null;
+}
 
-async function renderInvite(){try{const isTrip=state.inviteType==='trip';const invite=await api(`${isTrip?'/trips':'/groups'}/invitations/${encodeURIComponent(state.inviteToken)}`);return `${pageHead('A friend made a plan',isTrip?'You’re invited to a trip':'You’re invited to a group',`Expires ${dateFmt(invite.expires_at,{month:'short',day:'numeric',year:'numeric'})}`,'','')}<div class="card card-pad" style="max-width:560px"><div class="group-symbol">${icon(isTrip?'plane':'users',20)}</div><h2 style="margin:14px 0 7px">${esc(isTrip?invite.trip:invite.group)}</h2>${isTrip&&invite.destination?`<p class="small-muted">${esc(invite.destination)}</p>`:''}<p class="page-subtitle">${isTrip?'Respond to this trip separately from any travel group membership.':'Accept to join this reusable travel group. You will still be invited separately to each trip plan.'}</p><div class="form-actions" style="justify-content:flex-start">${isTrip?`<button class="button" data-action="respond-invite" data-value="interested">I’m interested ${icon('check',13)}</button><button class="button secondary" data-action="respond-invite" data-value="maybe">Maybe</button><button class="button danger-soft" data-action="respond-invite" data-value="not_interested">Can’t make it</button>`:`<button class="button" data-action="respond-invite" data-value="accept">Accept group invite ${icon('check',13)}</button><button class="button danger-soft" data-action="respond-invite" data-value="decline">Decline</button>`}</div></div>`;}catch(err){return `${pageHead('Invitation link','This invitation cannot be opened',err.message,'','')}<button class="button secondary" data-page="groups">View your groups</button>`;}}
+async function renderNotifications() {
+  const items=await api('/notifications');
+  const symbols={trip:'plane',trip_reminder:'clock',group:'users',partner:'building',property:'bed',expense:'wallet',review:'star'};
+  return `${pageHead('Stay in the loop','Notifications','Open an update to go to the relevant trip, invitation, or workspace.','read-all','Mark all read')}
+    <div class="card">${items.length ? items.map(n=>{
+      const target=notificationLink(n.link);
+      const content=`<span class="notice-icon">${icon(symbols[n.kind]||'bell',15)}</span><div class="notification-copy"><h3>${esc(n.title)}</h3><p>${esc(n.body)}</p><time datetime="${esc(n.created_at)}">${relativeTime(n.created_at)}</time></div>`;
+      return `<article class="notification-row notification-entry ${n.read?'':'unread'}">
+        ${target&&target.pathname!=='/notifications'
+          ? `<a class="notification-destination" href="${esc(target.pathname+target.hash)}" data-action="open-notification" data-id="${n.id}" data-unread="${!n.read}">${content}${icon('arrow',15)}</a>`
+          : `<div class="notification-destination">${content}</div>`}
+        ${n.read?'<span class="badge gray">Read</span>':`<button class="button secondary tiny" data-action="mark-read" data-id="${n.id}" aria-label="Mark read: ${esc(n.title)}">Mark read</button>`}</article>`;
+    }).join('') : `<div class="card-pad">${empty('Nothing new right now','New group invitations, trip updates and moderation decisions will show up here.','','','bell')}</div>`}</div>`;
+}
 
-function renderSettings(){const prefs=state.user.preferences||{};return `${pageHead('Your account','Profile & settings','Update the name and preferences used to personalise your group travel planning.','','')}<div class="two-column"><form class="card card-pad" data-form="profile"><div class="eyebrow">Traveller profile</div><h2 style="margin:7px 0 17px">A little about you</h2><div class="form-grid"><div class="field full"><label>Full name</label><input name="name" required maxlength="100" value="${esc(state.user.name)}"></div><div class="field full"><label>Email</label><input value="${esc(state.user.email)}" disabled><small>Email changes and email verification require a connected delivery provider.</small></div><div class="field"><label>Usual budget range</label><select name="budget"><option ${prefs.budget==='Under ₹10,000'?'selected':''}>Under ₹10,000</option><option ${prefs.budget==='₹10k–₹15k'?'selected':''}>₹10k–₹15k</option><option ${prefs.budget==='₹15k–₹25k'?'selected':''}>₹15k–₹25k</option><option ${prefs.budget==='₹25k+'?'selected':''}>₹25k+</option></select></div><div class="field"><label>Travel style</label><select name="style"><option ${prefs.style==='Slow and scenic'?'selected':''}>Slow and scenic</option><option ${prefs.style==='Active and outdoors'?'selected':''}>Active and outdoors</option><option ${prefs.style==='Food and culture'?'selected':''}>Food and culture</option><option ${prefs.style==='A bit of everything'?'selected':''}>A bit of everything</option></select></div><div class="field full"><label>Interests</label><div class="tag-row">${['Nature','Food','Culture','Adventure','Beach','History','Wellness'].map(x=>`<label class="tag"><input type="checkbox" name="interest" value="${x}" ${(prefs.interests||[]).includes(x)?'checked':''}> ${x}</label>`).join('')}</div></div><div class="field"><label>Preferred accommodation</label><select name="accommodation">${['Any','Homestay','Hotel','Villa','Hostel','Resort'].map(x=>`<option ${prefs.accommodation===x?'selected':''}>${x}</option>`).join('')}</select></div><div class="field"><label>Food preferences</label><input name="food" value="${esc(prefs.food||'')}" placeholder="Optional"></div></div><div class="form-actions"><button class="button" type="submit">Save preferences ${icon('check',13)}</button></div></form><aside class="grid"><div class="card card-pad"><div class="eyebrow">Account</div><h3 style="margin:7px 0 12px">Session and privacy</h3><div class="budget-row"><span>Account role</span><strong>${esc(roleTitle(state.user.role))}</strong></div><div class="budget-row"><span>Email verified</span><strong>${state.user.email_verified?'Yes':'Needs verification'}</strong></div><div class="budget-row"><span>Signed in as</span><strong>${esc(state.user.email)}</strong></div><button class="button secondary small" data-action="signout" style="margin-top:13px">${icon('logout',13)} Sign out</button></div><div class="callout blue">${icon('shield',15)} Contact permission is never requested on the web. Add invitees one at a time. Deleting a profile and all related data needs the production account-management workflow.</div><div class="card card-pad"><h3>About this workspace</h3><p class="small-muted">The browser build uses a local database and sample catalogue. See the deployment guide for configured providers, data ownership and the ten hackathon criteria.</p><button class="link-button" data-page="about">Read architecture notes ${icon('arrow',12)}</button></div></aside></div>`;}
+async function renderInvite() {
+  try {
+    const isTrip = state.inviteType === 'trip';
+    const invite = await api(`${isTrip?'/trips':'/groups'}/invitations/${encodeURIComponent(state.inviteToken)}`);
+    return `${pageHead('A friend made a plan',isTrip?'You have a trip invitation':'You have a group invitation',`Expires ${dateFmt(invite.expires_at,{month:'short',day:'numeric',year:'numeric'})}`)}
+      <section class="card card-pad invite-card"><div class="group-symbol">${icon(isTrip?'plane':'users',20)}</div>
+        <h2>${esc(isTrip ? invite.trip : invite.group)}</h2>
+        ${isTrip && invite.destination ? `<p class="small-muted">${esc(invite.destination)}</p>` : ''}
+        <p class="page-subtitle">${isTrip ? 'Respond to this trip separately from any travel group membership.' : 'Accept to open the group planning chat, see shared itineraries and join the conversation. This does not confirm you for a trip.'}</p>
+        <div class="form-actions invite-actions">${isTrip ? `<button class="button" data-action="respond-invite" data-value="interested">I'm interested ${icon('check',13)}</button><button class="button secondary" data-action="respond-invite" data-value="maybe">Maybe</button><button class="button danger-soft" data-action="respond-invite" data-value="not_interested">Can't make it</button>` : `<button class="button" data-action="respond-invite" data-value="accept">Accept group invite ${icon('check',13)}</button>`}</div>
+      </section>`;
+  } catch (error) {
+    return `${pageHead('Invitation link','This invitation cannot be opened',error.message)}<button class="button secondary" data-page="groups">View your groups</button>`;
+  }
+}
+
+function renderSettings(){const prefs=state.user.preferences||{};return `${pageHead('Your account','Profile & settings','Update the name and preferences used to personalise your group travel planning.','','')}<div class="two-column"><form class="card card-pad" data-form="profile"><div class="eyebrow">Traveller profile</div><h2 style="margin:7px 0 17px">A little about you</h2><div class="form-grid"><div class="field full"><label>Full name</label><input name="name" required maxlength="100" value="${esc(state.user.name)}"></div><div class="field full"><label>Email</label><input value="${esc(state.user.email)}" disabled><small>Email changes and email verification require a connected delivery provider.</small></div><div class="field"><label>Usual budget range</label><select name="budget"><option ${prefs.budget==='Under ₹10,000'?'selected':''}>Under ₹10,000</option><option ${prefs.budget==='₹10k–₹15k'?'selected':''}>₹10k–₹15k</option><option ${prefs.budget==='₹15k–₹25k'?'selected':''}>₹15k–₹25k</option><option ${prefs.budget==='₹25k+'?'selected':''}>₹25k+</option></select></div><div class="field"><label>Travel style</label><select name="style"><option ${prefs.style==='Slow and scenic'?'selected':''}>Slow and scenic</option><option ${prefs.style==='Active and outdoors'?'selected':''}>Active and outdoors</option><option ${prefs.style==='Food and culture'?'selected':''}>Food and culture</option><option ${prefs.style==='A bit of everything'?'selected':''}>A bit of everything</option></select></div><div class="field full"><label>Interests</label><div class="tag-row">${['Nature','Food','Culture','Adventure','Beach','History','Wellness'].map(x=>`<label class="tag"><input type="checkbox" name="interest" value="${x}" ${(prefs.interests||[]).includes(x)?'checked':''}> ${x}</label>`).join('')}</div></div><div class="field"><label>Preferred accommodation</label><select name="accommodation">${['Any','Homestay','Hotel','Villa','Hostel','Resort'].map(x=>`<option ${prefs.accommodation===x?'selected':''}>${x}</option>`).join('')}</select></div><div class="field"><label>Food preferences</label><input name="food" value="${esc(prefs.food||'')}" placeholder="Optional"></div></div><div class="form-actions"><button class="button" type="submit">Save preferences ${icon('check',13)}</button></div></form><aside class="grid"><div class="card card-pad"><div class="eyebrow">Account</div><h3 style="margin:7px 0 12px">Session and privacy</h3><div class="budget-row"><span>Account role</span><strong>${esc(roleTitle(state.user.role))}</strong></div><div class="budget-row"><span>Email verified</span><strong>${state.user.email_verified?'Yes':'Needs verification'}</strong></div><div class="budget-row"><span>Signed in as</span><strong>${esc(state.user.email)}</strong></div><button class="button secondary small" data-action="signout" style="margin-top:13px">${icon('logout',13)} Sign out</button></div><div class="callout blue">${icon('shield',15)} Contact permission is never requested on the web. Add invitees one at a time.</div><div class="card card-pad"><h3>About this workspace</h3><p class="small-muted">The browser build uses a local database and sample catalogue. See the deployment guide for configured providers, data ownership and the ten hackathon criteria.</p><button class="link-button" data-page="about">Read architecture notes ${icon('arrow',12)}</button></div><section class="card card-pad account-deletion" aria-labelledby="delete-account-heading">
+      <div class="eyebrow">Account removal</div><h2 id="delete-account-heading">Delete account</h2>
+      <p class="page-subtitle">Permanently remove your TripSync account and sign out on all devices.</p>
+      <button class="button danger-soft" type="button" data-action="delete-account">Delete account</button>
+    </section></aside></div>`;}
 
 async function renderPartner(){
   let pendingProfile=null;try{pendingProfile=await api('/partners/me')}catch{}
@@ -591,7 +767,7 @@ async function renderPartner(){
   const tab=state.partnerTab;
   return `${pageHead('Property partner portal',p.business_name,'Manage listing information, offers and direct enquiry channels. Clicks measure interest, not bookings.','new-property','Add a property')}<div class="stats-grid">${stat('building','Your listings',p.properties.length,'Across all review states','blue')}${stat('checkCircle','Published',p.properties.filter(x=>x.status==='approved').length,'Visible in public search','')}${stat('clock','In review',p.properties.filter(x=>x.status==='pending').length,'Admin approval required','yellow')}${stat('arrow','Contact clicks',p.properties.reduce((n,x)=>n+(x.engagement_clicks||0),0),'Not confirmed bookings','orange')}</div><div class="tab-row">${[['overview','Properties'],['offers','Offers'],['analytics','Analytics'],['business','Business profile']].map(([k,v])=>`<button class="tab-button ${tab===k?'active':''}" data-action="partner-tab" data-tab="${k}">${v}</button>`).join('')}</div>${tab==='overview'?partnerProperties(p):tab==='offers'?partnerOffers(p):tab==='analytics'?await partnerAnalytics():partnerBusiness(p)}`;
 }
-function partnerProperties(p){return `<div class="table-wrap"><table><thead><tr><th>Property</th><th>Status</th><th>Start rate</th><th>Contacts</th><th></th></tr></thead><tbody>${p.properties.map(x=>`<tr><td><div class="table-primary">${esc(x.name)}</div><div class="small-muted">${esc(x.destination)} · ${esc(x.property_type)}</div></td><td>${badge(x.status)}</td><td>${money(x.price_from)} / night</td><td>${x.engagement_clicks||0}</td><td class="table-actions"><button class="button secondary tiny" data-action="partner-edit-property" data-id="${x.id}">Edit</button><button class="link-button" data-action="new-offer" data-id="${x.id}">Add offer</button></td></tr>`).join('')||`<tr><td colspan="5">No listings yet. Add a property after verification.</td></tr>`}</tbody></table></div><div class="callout blue" style="margin-top:14px">${icon('shield',15)} Listing updates return to admin review before they reappear in search. The local build accepts HTTPS image links; multi-image upload and malware scanning are not connected.</div>`;}
+function partnerProperties(p){return `<div class="table-wrap"><table><thead><tr><th>Property</th><th>Status</th><th>Start rate</th><th>Contacts</th><th></th></tr></thead><tbody>${p.properties.map(x=>`<tr id="partner-property-${x.id}"><td><div class="table-primary">${esc(x.name)}</div><div class="small-muted">${esc(x.destination)} · ${esc(x.property_type)}</div></td><td>${badge(x.status)}</td><td>${money(x.price_from)} / night</td><td>${x.engagement_clicks||0}</td><td class="table-actions"><button class="button secondary tiny" data-action="partner-edit-property" data-id="${x.id}">Edit</button><button class="link-button" data-action="new-offer" data-id="${x.id}">Add offer</button></td></tr>`).join('')||`<tr><td colspan="5">No listings yet. Add a property after verification.</td></tr>`}</tbody></table></div><div class="callout blue" style="margin-top:14px">${icon('shield',15)} Listing updates return to admin review before they reappear in search. The local build accepts HTTPS image links; multi-image upload and malware scanning are not connected.</div>`;}
 function partnerOffers(p){const offers=p.properties.flatMap(prop=>prop.offers.map(o=>({...o,property_name:prop.name})));return offers.length?`<div class="table-wrap"><table><thead><tr><th>Offer</th><th>Property</th><th>Discount</th><th>Ends</th><th></th></tr></thead><tbody>${offers.map(o=>`<tr><td><div class="table-primary">${esc(o.title)}</div><div class="small-muted">${esc(o.terms)}</div></td><td>${esc(o.property_name)}</td><td>${o.kind==='percent'?`${o.value}%`:`${money(o.value)}`}</td><td>${dateFmt(o.valid_until)}</td><td><button class="button danger-soft tiny" data-action="end-offer" data-id="${o.id}">End offer</button></td></tr>`).join('')}</tbody></table></div>`:empty('No active offers','Publish a dated offer for one of your approved listings.','','','spark');}
 async function partnerAnalytics(){const a=await api('/partner/analytics');return `<div class="table-wrap"><table><thead><tr><th>Property</th><th>Status</th><th>Views</th><th>Search</th><th>Contact clicks</th><th>Bookings</th></tr></thead><tbody>${a.properties.map(x=>`<tr><td class="table-primary">${esc(x.name)}</td><td>${badge(x.status)}</td><td>${x.views}</td><td>${x.search_appearances}</td><td>${x.contact_clicks}</td><td>Not tracked</td></tr>`).join('')||`<tr><td colspan="6">Add an approved listing to see engagement.</td></tr>`}</tbody></table></div><p class="small-muted" style="margin-top:12px">${esc(a.note)}</p>`;}
 function partnerBusiness(p){return `<div class="two-column"><div class="card card-pad"><div class="eyebrow">Verification</div><h2 style="margin:7px 0">${esc(p.business_name)}</h2><div class="budget-row"><span>Representative</span><strong>${esc(p.representative)}</strong></div><div class="budget-row"><span>Contact phone</span><strong>${esc(p.phone)}</strong></div><div class="budget-row"><span>Business type</span><strong>${esc(p.business_type)}</strong></div><div class="budget-row"><span>Address</span><strong>${esc(p.address)}</strong></div><div class="budget-row"><span>Verification status</span>${badge(p.status)}</div><p class="small-muted" style="margin-top:14px">Business profile editing and document evidence upload require the configured identity/document storage provider.</p></div><div class="callout blue">${icon('shield',15)} Admins review partner verification. This demo listing has sample data and is not a real business endorsement.</div></div>`;}
@@ -619,12 +795,25 @@ function openModal(title, subtitle, body, wide=false){
   $('#modal-root').innerHTML=`<div class="modal-backdrop" data-action="backdrop-close"><section class="modal ${wide?'wide':''}" role="dialog" aria-modal="true" aria-labelledby="modal-title"><header class="modal-head"><div><h2 id="modal-title">${esc(title)}</h2><p>${esc(subtitle||'')}</p></div><button class="modal-x" data-action="modal-close" aria-label="Close dialog">${icon('close',16)}</button></header><div class="modal-body">${body}</div></section></div>`;
   $('.modal-backdrop')?.addEventListener('click',e=>{if(e.target.classList.contains('modal-backdrop'))closeModal()});
   document.addEventListener('keydown',modalEscape,{once:true});
-  setTimeout(()=>$('.modal input, .modal select, .modal textarea')?.focus(),30);
+  $('.modal input:not([type=hidden]), .modal select, .modal textarea')?.focus({preventScroll:true});
 }
 function modalEscape(e){if(e.key==='Escape')closeModal();else document.addEventListener('keydown',modalEscape,{once:true});}
 function closeModal(){ $('#modal-root').innerHTML=''; }
 function field(label,name,type='text',opts={}){return `<div class="field ${opts.full?'full':''}"><label for="f-${name}">${esc(label)}</label>${type==='textarea'?`<textarea id="f-${name}" name="${name}" ${opts.required?'required':''} maxlength="${opts.max||2000}" placeholder="${esc(opts.placeholder||'')}">${esc(opts.value||'')}</textarea>`:type==='select'?`<select id="f-${name}" name="${name}" ${opts.required?'required':''}>${opts.options.map(([v,l])=>`<option value="${esc(v)}">${esc(l)}</option>`).join('')}</select>`:`<input id="f-${name}" name="${name}" type="${type}" ${opts.required?'required':''} ${opts.min!==undefined?`min="${opts.min}"`:''} ${opts.max!==undefined?`max="${opts.max}"`:''} ${opts.step!==undefined?`step="${opts.step}"`:''} maxlength="${opts.maxLen||''}" value="${esc(opts.value||'')}" placeholder="${esc(opts.placeholder||'')}">`}</div>`;}
 function modalForm(form,inside,submit='Save',cancel=true){return `<form data-form="${form}">${inside}<div class="form-actions">${cancel?`<button class="button secondary" type="button" data-action="modal-close">Cancel</button>`:''}<button class="button" type="submit">${submit}</button></div></form>`;}
+
+function deleteAccountModal() {
+  openModal('Permanently delete your account?','This cannot be undone.',`<form data-form="delete-account">
+    <p class="muted">TripSync will sign you out everywhere and remove your profile, uploads, personal AI history, reviews, and chat messages you posted. Groups and trips you own pass to a remaining member, or are removed if no one is eligible. Shared itineraries, polls and expense records can remain without your account details.</p>
+    <p class="muted">Backups and downloaded or offline copies are not removed here. Manage copies on this device in the <a class="link-button" href="/offline.html" target="_blank" rel="noopener noreferrer">offline vault</a>.</p>
+    <div class="form-grid">
+      <div class="field"><label for="delete-current-password">Current password</label><input id="delete-current-password" name="password" type="password" autocomplete="current-password" required maxlength="128"></div>
+      <div class="field"><label for="delete-confirmation">Type DELETE to confirm</label><input id="delete-confirmation" name="confirmation" required pattern="DELETE" maxlength="6" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <div class="form-actions"><button class="button secondary" type="button" data-action="modal-close">Cancel</button>
+      <button class="button danger" type="submit">Permanently delete account</button></div>
+  </form>`);
+}
 
 async function createTripModal(groupId=null){
   const groups=await api('/groups');state.groupsData=groups;
@@ -633,6 +822,7 @@ async function createTripModal(groupId=null){
   openModal('Create a trip','Start with a few details. Dates and destination can be refined with your group.',modalForm('trip-create',body,'Create shared plan',true),true);
   if(groupId){const select=$('#f-group_id');if(select)select.value=String(groupId);}
 }
+function showGroupInviteLink(invite){const url=`${location.origin}${invite.share_url}`;openModal('Invitation link ready','Email delivery is not configured. Copy and send this seven-day link privately.',`<div class="field"><label>Shareable group invitation</label><input id="invite-link" readonly value="${esc(url)}"></div><div class="callout blue" style="margin-top:12px">${icon('clock',14)} Expires ${dateFmt(invite.invite_expires_at,{month:'short',day:'numeric',year:'numeric'})}. The invited person signs in with this email and accepts the invitation.</div><div class="form-actions"><button class="button secondary" data-action="modal-close">Close</button><button class="button" data-action="copy-invite">${icon('link',13)} Copy link</button></div>`);}
 async function inviteGroupModal(groupId){openModal('Invite a contact','Enter one email address. The whole address book is never imported.',modalForm('group-invite',`${field('Name (optional)','name','text',{maxLen:100,placeholder:'Their name'})}<div style="height:12px"></div>${field('Email address','email','email',{required:true,maxLen:320,placeholder:'friend@example.com'})}<input type="hidden" name="group_id" value="${groupId}">`,'Create invitation',true));}
 async function inviteTripModal(tripId){openModal('Invite a participant','They will be invited to this trip plan. An existing group membership does not confirm their participation.',modalForm('trip-invite',`${field('Name (optional)','name','text',{maxLen:100,placeholder:'Their name'})}<div style="height:12px"></div>${field('Email address','email','email',{required:true,maxLen:320,placeholder:'friend@example.com'})}<input type="hidden" name="trip_id" value="${tripId}">`,'Invite to trip',true));}
 function addItineraryModal(tripId){openModal('Suggest an itinerary item','Your group can react to the idea in the shared trip plan.',modalForm('itinerary-add',`<div class="form-grid">${field('Activity or place','title','text',{required:true,maxLen:160,placeholder:'Early tea trail'})}${field('Day number','day','number',{required:true,min:1,max:60,value:'1'})}${field('Time','time','time')}${field('Location','location','text',{maxLen:160})}${field('Estimated cost · ₹','cost','number',{min:0,value:'0'})}${field('Helpful link','url','url',{maxLen:500,placeholder:'https://…'})}${field('Notes','description','textarea',{full:true,max:1600})}<input type="hidden" name="trip_id" value="${tripId}"></div>`,'Add suggestion',true),true);}
@@ -643,31 +833,72 @@ function compromiseResultModal(result,tripId){state.compromisePlan=result;state.
 function expenseModal(trip){
   const members=trip.members.filter(m=>m.user_id && m.workspace_access);
   const options=members.map(m=>`<label class="check-invited"><span class="checkline"><input type="checkbox" name="participants" value="${m.user_id}" ${['interested','organizer'].includes(m.interest)?'checked':''}><strong>${esc(m.name)}</strong></span><span class="small-muted">${m.role==='organizer'?'organiser':esc(m.interest)}</span></label>`).join('');
-  openModal('Add a group expense','Keep the receipt amount in its local currency. Group balances and settle-up suggestions use INR.',modalForm('expense-create',`<div class="form-grid">${field('Expense name','title','text',{required:true,maxLen:160,placeholder:'Dinner or fuel'})}${field('Category','category','select',{options:['Transport','Stay','Food','Activity','Other'].map(x=>[x,x])})}${field('Receipt amount','amount','number',{required:true,min:.01,value:''})}${field('Receipt currency','currency','select',{options:['INR','USD','EUR','GBP'].map(x=>[x,x])})}${field('INR per 1 unit of receipt currency','exchange_rate_to_inr','number',{required:true,min:.000001,step:'any',value:'1',placeholder:'Use 1 for INR'})}<input type="hidden" name="exchange_rate_source" value="identity conversion"><input type="hidden" name="exchange_rate_date" value=""><div class="field full"><button type="button" class="link-button" data-action="fetch-fx">Fetch dated reference rate</button><span class="small-muted" id="fx-reference-note">Reference only; use your receipt/card conversion when available.</span></div>${field('Paid by','payer_id','select',{options:members.map(m=>[String(m.user_id),m.user_id===state.user.id?`${m.name} (you)`:m.name])})}<div class="field full"><span class="label">Share equally between</span><div>${options}</div></div>${field('Split details for custom shares (optional)','custom_shares','text',{maxLen:1000,placeholder:'Example: 12:500, 13:300'})}<p class="small-muted full">Custom shares are entered in the receipt currency using user ID:amount pairs. Leave blank to split equally. Dated FX quotes are reference rates, not bank/card rates.</p><input type="hidden" name="trip_id" value="${trip.id}"></div>`,'Save expense',true),true);
+  openModal('Add a group expense','Keep the receipt amount in its local currency. Group balances and settle-up suggestions use INR.',modalForm('expense-create',`<div class="form-grid">${field('Expense name','title','text',{required:true,maxLen:160,placeholder:'Dinner or fuel'})}${field('Category','category','select',{options:['Transport','Stay','Food','Activity','Other'].map(x=>[x,x])})}${field('Receipt amount','amount','number',{required:true,min:.01,step:.01,value:''})}${field('Receipt currency','currency','select',{options:['INR','USD','EUR','GBP'].map(x=>[x,x])})}${field('INR per 1 unit of receipt currency','exchange_rate_to_inr','number',{required:true,min:.000001,step:'any',value:'1',placeholder:'Use 1 for INR'})}<input type="hidden" name="exchange_rate_source" value="identity conversion"><input type="hidden" name="exchange_rate_date" value=""><div class="field full"><button type="button" class="link-button" data-action="fetch-fx">Fetch dated reference rate</button><span class="small-muted" id="fx-reference-note">Reference only; use your receipt/card conversion when available.</span></div>${field('Paid by','payer_id','select',{options:members.map(m=>[String(m.user_id),m.user_id===state.user.id?`${m.name} (you)`:m.name])})}<div class="field full"><span class="label">Share equally between</span><div>${options}</div></div>${field('Split details for custom shares (optional)','custom_shares','text',{maxLen:1000,placeholder:'Example: 12:500, 13:300'})}<p class="small-muted full">Custom shares are entered in the receipt currency using user ID:amount pairs. Leave blank to split equally. Dated FX quotes are reference rates, not bank/card rates.</p><input type="hidden" name="trip_id" value="${trip.id}"></div>`,'Save expense',true),true);
 }
 function reviewModal(slug){openModal('Write a destination review','Share a useful, specific note. Reviews enter a moderation queue before publication.',modalForm('review-create',`<div class="form-grid">${field('Overall rating · 1 to 5','rating','number',{required:true,min:1,max:5,value:'5'})}${field('Short title','title','text',{maxLen:140,placeholder:'A quiet morning is worth it'})}${field('Your review','body','textarea',{required:true,max:3000,placeholder:'What should another traveller know about visiting?'})}<div class="field full"><span class="label">Visited this destination?</span><label class="checkline"><input type="checkbox" name="visited"> I have visited. This is a self-reported visit; TripSync does not track my location.</label></div><input type="hidden" name="slug" value="${esc(slug)}"></div>`,'Submit for review',true),true);}
 function reportModal(entity,id){openModal('Report this content','Tell the moderation team what needs a closer look.',modalForm('report-create',`${field('Reason','reason','textarea',{required:true,max:240,placeholder:'Describe the concern'})}<input type="hidden" name="entity" value="${esc(entity)}"><input type="hidden" name="entity_id" value="${id}">`,'Send report',true));}
 function propertyModal(editId=null){const edit=editId?state.partnerProfile?.properties.find(p=>p.id===Number(editId)):null;const amenities=['Wi-Fi','Parking','Pool','Private pool','Kitchen','AC','Pets welcome','Family friendly','Accessible','Mountain view'];const body=`<div class="form-grid">${field('Property name','name','text',{required:true,maxLen:180,value:edit?.name||''})}${field('Destination','destination','text',{required:true,maxLen:120,value:edit?.destination||''})}${field('State','state','text',{maxLen:80,value:edit?.state||''})}${field('Property type','property_type','select',{options:['Hotel','Resort','Villa','Homestay','Guest house','Hostel','Service apartment','Eco-stay'].map(x=>[x,x])})}${field('Starting price per night · ₹','price_from','number',{required:true,min:0,value:edit?.price_from||''})}${field('Capacity','capacity','number',{required:true,min:1,max:1000,value:edit?.capacity||'2'})}${field('Number of rooms','rooms','number',{required:true,min:1,max:200,value:edit?.rooms||'1'})}${field('Official HTTPS website','booking_url','url',{maxLen:500,value:edit?.booking_url||'',placeholder:'https://your-property.example'})}${field('Phone','phone','tel',{maxLen:30,value:edit?.phone||''})}${field('WhatsApp number','whatsapp','tel',{maxLen:30,value:edit?.whatsapp||''})}${field('Cover image HTTPS link','image','url',{maxLen:500,value:edit?.image||'',placeholder:'https://…'})}${field('Description','description','textarea',{required:true,max:3000,full:true,value:edit?.description||''})}<div class="field full"><span class="label">Amenities and facilities</span><div class="tag-row">${amenities.map(x=>`<label class="tag"><input type="checkbox" name="amenities" value="${x}" ${(edit?.amenities||[]).includes(x)?'checked':''}> ${x}</label>`).join('')}</div></div><label class="checkline full"><input name="private_pool" type="checkbox" ${edit?.private_pool?'checked':''}> Private pool (only select if guests have exclusive access)</label>${edit?`<input type="hidden" name="property_id" value="${edit.id}">`:''}</div><p class="small-muted" style="margin-top:10px">Listings require admin approval. Add at least one official website, phone or WhatsApp contact. Image upload and virus scanning are not connected.</p>`;openModal(edit?'Edit property listing':'Add a property','Provide accurate details and a direct contact route.',modalForm(edit?'property-edit':'property-create',body,edit?'Submit changes for review':'Submit property for review',true),true);}
-function offerModal(propertyId){openModal('Create an offer','A dated offer appears active only through its published validity date.',modalForm('offer-create',`<div class="form-grid">${field('Offer title','title','text',{required:true,maxLen:140,placeholder:'Stay 3 nights, save 10%'})}${field('Discount type','kind','select',{options:[['percent','Percentage'],['fixed','Fixed rupee amount']]})}${field('Discount value','value','number',{required:true,min:.01})}${field('Valid through','valid_until','date',{required:true})}${field('Terms and restrictions','terms','textarea',{max:1200,full:true,placeholder:'Room or stay-date restrictions'})}<input type="hidden" name="property_id" value="${propertyId}"></div>`,'Publish offer',true));}
+function offerModal(propertyId){openModal('Create an offer','A dated offer appears active only through its published validity date.',modalForm('offer-create',`<div class="form-grid">${field('Offer title','title','text',{required:true,maxLen:140,placeholder:'Stay 3 nights, save 10%'})}${field('Discount type','kind','select',{options:[['percent','Percentage'],['fixed','Fixed rupee amount']]})}${field('Discount value','value','number',{required:true,min:.01,step:.01})}${field('Valid through','valid_until','date',{required:true})}${field('Terms and restrictions','terms','textarea',{max:1200,full:true,placeholder:'Room or stay-date restrictions'})}<input type="hidden" name="property_id" value="${propertyId}"></div>`,'Publish offer',true));}
 function shortlistModal(kind,id){const trips=state.dashboardData?.trips||[];openModal('Save this idea to a trip','This adds a visible idea to that trip’s shared itinerary and notifies its participants.',trips.length?modalForm('shortlist-save',`<div class="grid">${field('Trip','trip_id','select',{required:true,options:trips.filter(t=>!['dropped','completed'].includes(t.status)).map(t=>[String(t.id),`${t.name}${t.destination?` · ${t.destination}`:''}`])})}<input type="hidden" name="entity_type" value="${kind}"><input type="hidden" name="entity_id" value="${esc(id)}"></div>`,'Share with trip',true):`<p class="small-muted">Create a trip first, then save this idea to its shared shortlist.</p><button class="button" data-action="create-trip">Create a trip</button>`,false);}
 
 async function submitForm(event){
   const form=event.target.closest('form[data-form]');if(!form)return;if(form.dataset.submitting==='true'){event.preventDefault();return;}event.preventDefault();form.dataset.submitting='true';
   const fd=new FormData(form);const value=name=>String(fd.get(name)||'').trim();const num=name=>value(name)===''?undefined:Number(value(name));const list=name=>fd.getAll(name).map(String);const formType=form.dataset.form;const button=form.querySelector('[type=submit]');if(button){button.disabled=true;button.dataset.old=button.innerHTML;button.innerHTML='<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Saving…';}
   try{
+    if(formType==='delete-account'){
+      const token=state.token;
+      const result=await api('/auth/delete-account',{method:'POST',body:{password:String(fd.get('password')??''),confirmation:value('confirmation')}});
+      if(state.token!==token)return;
+      clearSession();
+      history.replaceState({},'','/');
+      renderLanding();
+      window.scrollTo(0,0);
+      toast(result.status==='deleted'?'Your account was permanently deleted.':'You’re signed out everywhere. TripSync will finish removing your account data in the background.');
+      return;
+    }
     if(formType==='login'||formType==='register'){
-      const data={email:value('email'),password:String(fd.get('password')??'')};if(formType==='register')data.name=value('name');const res=await api(`/auth/${formType==='login'?'login':'register'}`,{method:'POST',body:data});state.token=res.access_token;state.user=res.user;sessionStorage.setItem('tripsync_token',state.token);selectStartingPage();toast(formType==='register'?'Account created. Email verification delivery needs configuration.':'Welcome back.');await renderPage();window.scrollTo(0,0);pollNotifications();return;
+      const data={email:value('email'),password:String(fd.get('password')??'')};if(formType==='register')data.name=value('name');const res=await api(`/auth/${formType==='login'?'login':'register'}`,{method:'POST',body:data});state.token=res.access_token;state.user=res.user;sessionStorage.setItem('tripsync_token',state.token);selectStartingPage();toast(formType==='register'?'Account created. Email verification delivery needs configuration.':'Welcome back.');await renderPage();if(!location.hash)window.scrollTo(0,0);pollNotifications();return;
     }
     if(formType==='trip-create'){
       const data={name:value('name'),destination:value('destination'),departure:value('departure'),group_id:num('group_id'),start_date:value('start_date'),end_date:value('end_date'),budget_pp:num('budget_pp')||0,deadline:value('deadline'),expected_size:num('expected_size')||4,minimum_size:num('minimum_size')||2,accommodation:value('accommodation'),description:value('description'),interests:list('interests'),privacy:value('privacy')};const trip=await api('/trips',{method:'POST',body:data});closeModal();state.selectedTrip=trip.id;state.tripTab='overview';state.page='trip-detail';toast('Shared trip plan created.');await renderPage();return;
     }
-    if(formType==='group-create'){const g=await api('/groups',{method:'POST',body:{name:value('name'),description:value('description'),category:value('category')}});closeModal();state.selectedGroup=g.id;state.page='group-detail';toast('Travel group created.');await renderPage();return;}
+    if(formType==='stay-search'){
+      state.stayFilter={destination:value('destination'),property_type:value('property_type'),max_price:value('max_price'),guests:value('guests'),private_pool:fd.has('private_pool')};
+      await renderPage();
+      return;
+    }
+    if(formType==='group-create'){const g=await api('/groups',{method:'POST',body:{name:value('name'),description:value('description'),category:value('category')}});closeModal();toast('Travel group created.');await showGroup(g.id);return;}
     if(formType==='extend-deadline'||formType==='drop-trip'){if(await submitModalUtility(formType,form))return;}
-    if(formType==='group-invite'){const groupId=value('group_id');const invite=await api(`/groups/${groupId}/invitations`,{method:'POST',body:{name:value('name'),email:value('email')}});closeModal();const url=`${location.origin}${invite.share_url}`;openModal('Invitation link ready','Email delivery is not configured. Copy and send this seven-day link privately.',`<div class="field"><label>Shareable group invitation</label><input id="invite-link" readonly value="${esc(url)}"></div><div class="callout blue" style="margin-top:12px">${icon('clock',14)} Expires ${dateFmt(invite.invite_expires_at,{month:'short',day:'numeric',year:'numeric'})}. The invited person signs in with this email and accepts the invitation.</div><div class="form-actions"><button class="button secondary" data-action="modal-close">Close</button><button class="button" data-action="copy-invite">${icon('link',13)} Copy link</button></div>`);toast('Invitation created. Share the private link directly.');return;}
+    if(formType==='group-chat'||formType==='group-share-plan'){
+      const groupId=state.selectedGroup;
+      const body=formType==='group-chat'?{body:value('body')}:{trip_id:num('trip_id')};
+      await api(`/groups/${groupId}/chat`,{method:'POST',body});
+      form.reset();
+      form.dataset.submitting='false';
+      button.disabled=false;
+      button.innerHTML=button.dataset.old;
+      await refreshGroupChat(groupId,true);
+      return;
+    }
+    if(formType==='group-invite'){
+      const invite=await api(`/groups/${value('group_id')}/invitations`,{method:'POST',body:{name:value('name'),email:value('email')}});
+      showGroupInviteLink(invite);
+      toast('Invitation created. Share the private link directly.');
+      await renderPage();
+      return;
+    }
     if(formType==='trip-invite'){const member=await api(`/trips/${value('trip_id')}/members`,{method:'POST',body:{name:value('name'),email:value('email')}});closeModal();const url=`${location.origin}${member.share_url}`;openModal('Trip invitation ready','Email delivery is not configured. Copy and send this expiring link privately.',`<div class="field"><label>Shareable trip invitation</label><input id="invite-link" readonly value="${esc(url)}"></div><div class="callout blue" style="margin-top:12px">${icon('clock',14)} Link expires ${dateFmt(member.invite_expires_at,{month:'short',day:'numeric',year:'numeric'})}. The invited person signs in with this email and responds to the trip.</div><div class="form-actions"><button class="button secondary" data-action="modal-close">Close</button><button class="button" data-action="copy-invite">${icon('link',13)} Copy link</button></div>`);toast('Trip invitation created.');await renderPage();return;}
     if(formType==='itinerary-add'){const tid=value('trip_id');const data={title:value('title'),day:num('day'),time:value('time'),location:value('location'),cost:num('cost')||0,url:value('url'),description:value('description')};await api(`/trips/${tid}/itinerary`,{method:'POST',body:data});closeModal();state.tripTab='itinerary';toast('Itinerary suggestion added.');await renderPage();return;}
     if(formType==='reminder-create'){const tid=value('trip_id'),item=value('item_id'),remindAt=new Date(value('remind_at'));if(Number.isNaN(remindAt.getTime()))throw new Error('Choose a valid reminder time.');await api(`/trips/${tid}/itinerary/${item}/reminders`,{method:'POST',body:{remind_at:remindAt.toISOString()}});closeModal();toast('Reminder scheduled for participating group members.');await renderPage();return;}
-    if(formType==='compromise-plan'){const tid=value('trip_id');const data={};for(const key of ['place_a','place_b','budget_pp','other_spend_pp','cost_a_pp','cost_b_pp','transport_a_pp','transport_b_pp','transport_both_pp','minutes_a','minutes_b','minutes_between','hours_a','hours_b','days','hours_per_day'])data[key]=num(key);const result=await api(`/trips/${tid}/compromise-plan`,{method:'POST',body:data});closeModal();compromiseResultModal(result,tid);return;}
+    if(formType==='compromise-plan'){
+      const tid=value('trip_id');
+      const data={place_a:value('place_a'),place_b:value('place_b')};
+      for(const key of ['budget_pp','other_spend_pp','cost_a_pp','cost_b_pp','transport_a_pp','transport_b_pp','transport_both_pp','minutes_a','minutes_b','minutes_between','hours_a','hours_b','days','hours_per_day'])data[key]=num(key);
+      const result=await api(`/trips/${tid}/compromise-plan`,{method:'POST',body:data});
+      closeModal();
+      compromiseResultModal(result,tid);
+      return;
+    }
     if(formType==='poll-create'){const tid=value('trip_id');const choices=[value('choice1'),value('choice2'),value('choice3')].filter(Boolean);await api(`/trips/${tid}/polls`,{method:'POST',body:{question:value('question'),choices,deadline:value('deadline'),multi_select:fd.has('multi_select')}});closeModal();state.tripTab='polls';toast('Poll opened for your group.');await renderPage();return;}
     if(formType==='poll-vote'){const tid=value('trip_id'),pid=value('poll_id');const choices=fd.getAll('choices').map(String);const payload=choices.length?{choices}:{choice:value('choice')};await api(`/trips/${tid}/polls/${pid}/vote`,{method:'POST',body:payload});toast('Your poll vote is recorded.');await renderPage();return;}
     if(formType==='settlement-create'){const tid=state.tripData.id,from=num('from_user_id'),to=num('to_user_id');if(from===to)throw new Error('Choose two different trip participants.');await api(`/trips/${tid}/settlements`,{method:'POST',body:{from_user_id:from,to_user_id:to,amount:num('amount'),note:value('note')}});toast('Settlement proposed. No payment was sent.');await renderPage();return;}
@@ -680,7 +911,7 @@ async function submitForm(event){
     if(formType==='profile'){const interests=list('interest');const user=await api('/profile',{method:'PATCH',body:{name:value('name'),preferences:{budget:value('budget'),style:value('style'),interests,accommodation:value('accommodation'),food:value('food')}}});state.user=user;toast('Profile preferences saved.');await renderPage();return;}
     if(formType==='budget'){const data={destination:value('destination'),month:value('month'),days:num('days'),group_size:num('group_size'),transport_mode:value('transport_mode')};for(const k of ['transport_per_person','stay_per_night_group','food_per_person_day','activities_per_person_day'])if(value(k))data[k]=num(k);state.budgetResult=await api('/ai/budget-estimate',{method:'POST',body:data});toast('Budget range calculated using sample references.');await renderPage();return;}
     if(formType==='compare'){const destinations=list('destinations');state.compareResult=await api('/ai/compare-destinations',{method:'POST',body:{destinations,days:num('days'),group_size:num('group_size'),month:value('month')}});toast('Destination estimates compared.');await renderPage();return;}
-    if(formType==='concierge'){const message=value('message');if(!message)return;state.aiTurns.push({role:'user',text:message});$('#ai-message').value='';$('#chat-area').innerHTML=state.aiTurns.map(t=>`<div class="chat-bubble ${t.role==='user'?'user':''}">${esc(t.text)}</div>`).join('')+`<div class="chat-bubble">Running 5-agent place recommendation pipeline…</div>`;$('#chat-area').scrollTop=$('#chat-area').scrollHeight;const result=await api('/ai/concierge',{method:'POST',body:{message,conversation_id:state.aiConversation}});state.aiConversation=result.conversation_id;state.aiProvider=result.provider;state.aiLastResult=result;state.aiResults=result.recommendations||[...(result.destinations||[]),...(result.attractions||[]),...(result.properties||[])];state.aiTurns.push({role:'assistant',text:result.explanation});window.TripSyncMFE?.emit('ai:recommended',{run_id:result.run_id});await renderPage();return;}
+    if(formType==='concierge'){const message=value('message');if(!message)return;state.aiTurns.push({role:'user',text:message});$('#ai-message').value='';$('#chat-area').innerHTML=state.aiTurns.map(t=>`<div class="chat-bubble ${t.role==='user'?'user':''}">${esc(t.text)}</div>`).join('')+`<div class="chat-bubble">Looking for places that fit your trip…</div>`;$('#chat-area').scrollTop=$('#chat-area').scrollHeight;const result=await api('/ai/concierge',{method:'POST',body:{message,conversation_id:state.aiConversation}});state.aiConversation=result.conversation_id;state.aiProvider=result.provider;state.aiLastResult=result;state.aiResults=result.recommendations||[...(result.destinations||[]),...(result.attractions||[]),...(result.properties||[])];state.aiTurns.push({role:'assistant',text:result.explanation});window.TripSyncMFE?.emit('ai:recommended',{run_id:result.run_id});await renderPage();return;}
     if(formType==='shortlist-save'){const item=await api('/ai/shortlist',{method:'POST',body:{trip_id:num('trip_id'),entity_type:value('entity_type'),entity_id:value('entity_id')}});closeModal();state.page='trip-detail';state.selectedTrip=num('trip_id');state.tripTab='itinerary';toast('Idea shared to the trip itinerary.');await renderPage();return;}
     if(formType==='trip-comment'){const tid=value('trip_id');await api(`/trips/${tid}/discussion`,{method:'POST',body:{body:value('body')}});state.tripTab='discussion';toast('Note added to the trip discussion.');await renderPage();return;}
     if(formType==='document'){const file=fd.get('file');const tid=value('trip_id');const formData=new FormData();formData.append('file',file);formData.append('confirm_shared',fd.has('confirm_shared')?'true':'false');await api(`/documents${tid?`?trip_id=${encodeURIComponent(tid)}`:''}`,{method:'POST',body:formData});toast(tid?'Document shared with participating trip members.':'Private document uploaded.');await renderPage();return;}
@@ -703,7 +934,7 @@ async function handleClick(event){
   const pageButton=event.target.closest('[data-page]');
   if(pageButton){
     event.preventDefault();
-    if(pageButton.closest('#modal-root')) closeModal();
+    if(pageButton.closest('.modal'))closeModal();
     go(pageButton.dataset.page);
     return;
   }
@@ -715,14 +946,46 @@ async function handleClick(event){
     if(action==='landing-auth'){state.afterAuth={page:el.dataset.next,destination:el.dataset.destination};renderAuth(el.dataset.register==='true');window.scrollTo(0,0);return;}
     if(action==='show-landing'){state.afterAuth=null;history.replaceState({},'','/');renderLanding();window.scrollTo(0,0);return;}
     if(action==='signout'){signOut();return;}
-    if(action==='create-trip'){await createTripModal();return;}
+    if(action==='delete-account'){deleteAccountModal();return;}
+    if(action==='create-trip'){await createTripModal(state.page==='group-detail'?state.selectedGroup:null);return;}
     if(action==='create-trip-from-group'){await createTripModal(id);return;}
     if(action==='create-group'){openModal('Create a travel group','Create a reusable circle. You can invite contacts individually after creating it.',modalForm('group-create',`<div class="grid">${field('Group name','name','text',{required:true,maxLen:120,placeholder:'The weekend crew'})}${field('Category','category','select',{options:['Friends','Family','College Friends','Office Colleagues','Adventure Group','Travel Community','Custom'].map(x=>[x,x])})}${field('Description','description','textarea',{max:1200,placeholder:'What brings this group together?'})}</div>`,'Create group',true));return;}
     if(action==='open-trip'){state.selectedTrip=Number(id);state.tripTab='overview';state.page='trip-detail';await renderPage();return;}
-    if(action==='open-group'){if(!id){go('groups');return;}state.selectedGroup=Number(id);state.page='group-detail';await renderPage();return;}
-    if(action==='respond-invite'){if(state.inviteType==='trip'){await api(`/trips/invitations/${encodeURIComponent(state.inviteToken)}/respond`,{method:'POST',body:{interest:el.dataset.value}});toast('Your trip invitation response was saved.');}else{await api(`/groups/invitations/${encodeURIComponent(state.inviteToken)}/respond`,{method:'POST',body:{action:el.dataset.value}});toast(el.dataset.value==='accept'?'You joined the travel group.':'Invitation declined.');}state.page=state.inviteType==='trip'?'trips':'groups';history.replaceState({},'',`/${state.page}`);await renderPage();return;}
-    if(action==='trip-tab'){state.tripTab=el.dataset.tab;await renderPage();return;}
+    if(action==='open-group'){if(!id){go('groups');return;}await showGroup(id);return;}
+    if(action==='respond-invite'){
+      el.disabled=true;
+      try {
+        const token=encodeURIComponent(state.inviteToken);
+        if(state.inviteType==='trip'){
+          await api(`/trips/invitations/${token}/respond`,{method:'POST',body:{interest:el.dataset.value}});
+          toast('Your trip invitation response was saved.');
+          go('trips');
+        } else {
+          const membership=await api(`/groups/invitations/${token}/respond`,{method:'POST',body:{action:'accept'}});
+          state.inviteToken=null;
+          state.inviteType=null;
+          toast('You joined the group.');
+          await showGroup(membership.group_id);
+        }
+      } finally {
+        el.disabled=false;
+      }
+      return;
+    }
+    if(action==='trip-tab'){
+      state.tripTab=el.dataset.tab;
+      history.replaceState({},'',`/trips/${state.selectedTrip}/${state.tripTab}`);
+      await renderPage();
+      return;
+    }
     if(action==='invite-group'){await inviteGroupModal(id);return;}
+    if(action==='renew-group-invite'){
+      if(!confirm('Renew this invitation? The previous link will stop working.'))return;
+      const invite=await api(`/groups/${el.dataset.group}/invitations/${id}/resend`,{method:'POST'});
+      showGroupInviteLink(invite);
+      toast('Invitation renewed. Share the new link privately.');
+      return;
+    }
     if(action==='invite-trip-member'){await inviteTripModal(id);return;}
     if(action==='member-role'){await api(`/groups/${el.dataset.group}/members/${id}/role`,{method:'POST',body:{role:el.dataset.role}});toast('Group role updated.');await renderPage();return;}
     if(action==='remove-member'){if(!confirm('Remove this person from the reusable group? Their trip responses stay separate.'))return;await api(`/groups/${el.dataset.group}/members/${id}`,{method:'DELETE'});toast('Group member removed.');await renderPage();return;}
@@ -766,15 +1029,37 @@ async function handleClick(event){
     if(action==='save-ai-result'){await shortlistFromAI(el.dataset.type,id);return;}
     if(action==='create-trip-from-result'){await createTripModal();return;}
     if(action==='read-all'){await api('/notifications/read-all',{method:'POST'});toast('Notifications marked as read.');await renderPage();return;}
+    if(action==='open-notification'){
+      if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+      const target=notificationLink(el.getAttribute('href'));
+      if(!target)return;
+      event.preventDefault();
+      const version=renderVersion;
+      if(el.dataset.unread==='true'){
+        try{await api(`/notifications/${id}/read`,{method:'PATCH'});}
+        catch{if(state.user)toast('Could not mark this notification as read.','error');}
+      }
+      if(!state.user||version!==renderVersion)return;
+      history.pushState({},'',target.pathname+target.hash);
+      Object.assign(state,appRoute(target.pathname));
+      window.scrollTo(0,0);
+      await renderPage();
+      return;
+    }
     if(action==='mark-read'){await api(`/notifications/${id}/read`,{method:'PATCH'});await renderPage();return;}
     if(action==='download-doc'){const response=await fetch(`${API}/documents/${id}/download`,{headers:{Authorization:`Bearer ${state.token}`}});if(!response.ok)throw new Error('Could not download this file.');const blob=await response.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=el.dataset.filename||'trip-document';a.click();URL.revokeObjectURL(a.href);return;}
-    if(action==='save-offline'){if(await window.TripSyncOffline?.save(id,state.token,el.dataset.filename))toast('Encrypted copy saved on this device.');return;}
+    if(action==='save-offline'){if(await window.TripSyncOffline?.save(id,state.token,el.dataset.filename)){toast('Encrypted copy saved on this device.');await renderPage();}return;}
     if(action==='open-offline'){await window.TripSyncOffline?.open(id);return;}
     if(action==='delete-doc'){if(!confirm('Delete this document from the server? Any copies already downloaded by trip members cannot be recalled.'))return;await api(`/documents/${id}`,{method:'DELETE'});toast('Document deleted from TripSync.');await renderPage();return;}
     if(action==='open-partner'||action==='new-property'){state.page='partner';await renderPage();if(action==='new-property')propertyModal();return;}
     if(action==='open-admin'){state.page='admin';state.adminTab='overview';await renderPage();return;}
     if(action==='new-property'){propertyModal();return;}
-    if(action==='partner-tab'){state.partnerTab=el.dataset.tab;await renderPage();return;}
+    if(action==='partner-tab'){
+      state.partnerTab=el.dataset.tab;
+      history.replaceState({},'',`/partner/${state.partnerTab==='overview'?'properties':state.partnerTab}`);
+      await renderPage();
+      return;
+    }
     if(action==='admin-tab'){state.adminTab=el.dataset.tab;await renderPage();return;}
     if(action==='partner-edit-property'){state.partnerProfile=await api('/partners/me');propertyModal(id);return;}
     if(action==='new-offer'){offerModal(id);return;}
@@ -816,6 +1101,10 @@ document.addEventListener('change',async event=>{if(event.target.id==='destinati
   if(event.target.id==='f-currency'){const form=event.target.closest('form');const rate=form?.elements.namedItem('exchange_rate_to_inr');if(rate){rate.value=event.target.value==='INR'?'1':'';delete rate.dataset.referenceValue;}form?.elements.namedItem('exchange_rate_source')&&(form.elements.namedItem('exchange_rate_source').value=event.target.value==='INR'?'identity conversion':'manual receipt');form?.elements.namedItem('exchange_rate_date')&&(form.elements.namedItem('exchange_rate_date').value='');const note=form?.querySelector('#fx-reference-note');if(note)note.textContent=event.target.value==='INR'?'INR uses an identity rate of 1.':'Reference only; use your receipt/card conversion when available.';}
   if(event.target.id==='trip-status-filter'){const status=event.target.value;api('/trips').then(trips=>{const rows=trips.filter(t=>(status==='all'||t.status===status)&&`${t.name} ${t.destination}`.toLowerCase().includes(state.tripSearch.toLowerCase()));$('#trip-list').innerHTML=rows.map(tripRow).join('')||empty('No trips in that status','Try a different status filter.','','','plane');}).catch(err=>toast(err.message,'error'));}
 });
-window.addEventListener('popstate',()=>{if(!state.user){if(location.pathname.startsWith('/invite/'))renderAuth();else if(!$('.travel-landing'))renderLanding();return;}const path=location.pathname.replace(/^\//,'');const valid=menuItems.some(x=>x.id===path)||['admin','partner','about','privacy','terms'].includes(path);state.page=valid?path:'home';renderPage();});
+window.addEventListener('popstate',()=>{
+  if(!state.user){if(location.pathname!=='/'&&appRoute(location.pathname))renderAuth();else if(!$('.travel-landing'))renderLanding();return;}
+  Object.assign(state,appRoute(location.pathname)||{page:'home'});
+  renderPage();
+});
 
 start();

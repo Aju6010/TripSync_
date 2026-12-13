@@ -1,11 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Platform, Text, View } from 'react-native';
-import { bffClient } from '../api/bffClient';
-import { ScreenHeading, ScreenScroll, uiStyles } from '../ui/layout';
+import { Linking, Platform, Pressable, ScrollView, Text } from 'react-native';
+import { BFF_BASE_URL, bffClient } from '../api/bffClient';
 import { Action } from './TripWorkspace';
 
+interface Notice {
+  id: number;
+  title: string;
+  body: string;
+  link: string;
+  read: boolean;
+}
+
+function notificationUrl(link: string): string | null {
+  if (typeof link !== 'string' || !/^\/[a-zA-Z0-9_/#-]+$/.test(link) || link.startsWith('//') || link === '/notifications') {
+    return null;
+  }
+  return `${BFF_BASE_URL.replace(/\/+$/, '')}${link}`;
+}
+
 export function RemindersScreen() {
-  const [rows, setRows] = useState<{ id: number; title: string; body: string; read: boolean }[]>([]);
+  const [rows, setRows] = useState<Notice[]>([]);
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const projectId = process.env.EXPO_PUBLIC_EAS_PROJECT_ID;
@@ -36,23 +50,40 @@ export function RemindersScreen() {
     await bffClient.send('/api/v1/notifications/push/device', { token }, enabled ? 'PUT' : 'DELETE');
     setStatus(enabled ? 'This device is registered for reminder push.' : 'Push registration removed for this device.');
   }
+  async function openNotice(row: Notice, url: string) {
+    await Linking.openURL(url);
+    if (!row.read) {
+      await bffClient.request(`/api/v1/notifications/${row.id}/read`, { method: 'PATCH' });
+      await load();
+    }
+  }
   useEffect(() => { load().catch(error => setStatus(error.message)); }, []);
-  return <ScreenScroll>
-    <ScreenHeading kicker="Trip updates" title="Notifications & reminders"
-      action={<Action label="Refresh notifications" disabled={busy} onPress={() => act(load)} />} />
-    {Platform.OS !== 'web' && <View style={[uiStyles.panel, uiStyles.row]}>
+  return <ScrollView contentContainerStyle={{ padding: 16, gap: 10 }}>
+    <Text style={{ fontSize: 21, fontWeight: '700' }}>Notifications & reminders</Text>
+    <Action label="Refresh notifications" disabled={busy} onPress={() => act(load)} />
+    {Platform.OS !== 'web' && <>
       <Action label="Enable push on this device" disabled={busy} onPress={() => act(() => setPush(true))} />
       <Action label="Disable push on this device" disabled={busy} onPress={() => act(() => setPush(false))} />
-    </View>}
-    {!!status && <Text accessibilityRole="alert" style={uiStyles.error}>{status}</Text>}
-    {rows.map(row => <View key={row.id} style={uiStyles.card}>
-      <Text style={row.read ? uiStyles.secondaryText : uiStyles.primaryText}>{row.title}</Text>
-      <Text style={uiStyles.secondaryText}>{row.body}</Text>
-      {!row.read && <Action label="Mark as read" disabled={busy} onPress={() => act(async () => {
-        await bffClient.request(`/api/v1/notifications/${row.id}/read`, { method: 'PATCH' });
-        await load();
-      })} />}
-    </View>)}
-    {!rows.length && <View style={uiStyles.card}><Text>No notifications yet.</Text></View>}
-  </ScreenScroll>;
+    </>}
+    {rows.map(row => {
+      const url = notificationUrl(row.link);
+      const text = <>
+        <Text style={{ fontWeight: row.read ? '400' : '700' }}>{row.title}</Text>
+        <Text>{row.body}</Text>
+      </>;
+      return <React.Fragment key={row.id}>
+        {url ? <Pressable accessibilityRole="link" accessibilityHint="Opens the related page in the TripSync web app"
+          disabled={busy} onPress={() => act(() => openNotice(row, url))}>
+          {text}
+          <Text style={{ color: '#295b4b', textDecorationLine: 'underline' }}>Open in TripSync web</Text>
+        </Pressable> : text}
+        {!row.read && <Action label="Mark as read" disabled={busy} onPress={() => act(async () => {
+          await bffClient.request(`/api/v1/notifications/${row.id}/read`, { method: 'PATCH' });
+          await load();
+        })} />}
+      </React.Fragment>;
+    })}
+    {!rows.length && <Text>No notifications yet.</Text>}
+    {!!status && <Text accessibilityRole="alert">{status}</Text>}
+  </ScrollView>;
 }

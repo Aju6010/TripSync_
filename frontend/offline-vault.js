@@ -118,7 +118,7 @@
       link.href = url;
       link.download = metadata.filename || 'trip-document';
       link.click();
-      URL.revokeObjectURL(url);
+      global.setTimeout(() => URL.revokeObjectURL(url), 60_000);
       return true;
     } catch {
       throw new Error('Could not unlock this copy. Check the passphrase; the file has not been changed.');

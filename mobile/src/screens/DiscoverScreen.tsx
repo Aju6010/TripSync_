@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { bffClient } from '../api/bffClient';
-import { ScreenHeading, ScreenScroll, uiStyles, useWorkspaceLayout } from '../ui/layout';
 
 interface DestinationItem {
   slug: string;
@@ -14,7 +13,6 @@ interface DestinationItem {
 
 export function DiscoverScreen() {
   const [places, setPlaces] = useState<DestinationItem[]>([]);
-  const { roomyCards } = useWorkspaceLayout();
 
   useEffect(() => {
     bffClient
@@ -24,17 +22,30 @@ export function DiscoverScreen() {
   }, []);
 
   return (
-    <ScreenScroll>
-      <ScreenHeading kicker="Postcards from India" title="Discover Places" />
-      <View style={uiStyles.cards}>
-        {places.map((p) => (
-          <View key={p.slug} style={[uiStyles.card, roomyCards ? uiStyles.halfCard : uiStyles.fullCard]}>
-            <Text accessibilityRole="header" style={uiStyles.primaryText}>{p.name}, {p.state}</Text>
-            <Text style={uiStyles.secondaryText}>{p.category} · Best: {p.best_season}</Text>
-            <Text style={uiStyles.secondaryText}>Indicative range: {p.budget_range}</Text>
-          </View>
-        ))}
-      </View>
-    </ScreenScroll>
+    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      <Text style={styles.kicker}>CACHED CATALOGUE</Text>
+      <Text style={styles.heading}>Discover Places</Text>
+      {places.map((p) => (
+        <View key={p.slug} style={styles.card}>
+          <Text style={styles.title}>
+            {p.name}, {p.state}
+          </Text>
+          <Text style={styles.sub}>
+            {p.category} · Best: {p.best_season}
+          </Text>
+          <Text style={styles.sub}>Indicative range: {p.budget_range}</Text>
+        </View>
+      ))}
+    </ScrollView>
   );
 }
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f7f7f4' },
+  content: { padding: 16, gap: 10 },
+  kicker: { fontSize: 10, fontWeight: '700', letterSpacing: 1.4, color: '#36745e' },
+  heading: { fontSize: 22, fontWeight: '800', color: '#1d282a', marginTop: 4 },
+  card: { backgroundColor: '#fff', borderRadius: 12, padding: 14, borderWidth: 1, borderColor: '#e8eae5', gap: 4 },
+  title: { fontSize: 15, fontWeight: '700', color: '#1d282a' },
+  sub: { fontSize: 13, color: '#647071' },
+});

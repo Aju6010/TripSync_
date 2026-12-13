@@ -17,7 +17,6 @@ export interface PlaceRecommendationResponse {
   run_id: string;
   mode: string;
   provider: string;
-  scoring_provider?: string;
   explanation: string;
   cache_hit: boolean;
   cache_backend: string;
@@ -28,7 +27,7 @@ export interface PlaceRecommendationResponse {
     name: string;
     destination?: string;
     state?: string;
-    match_score?: number | null;
+    match_score?: number;
     match_reasons?: string[];
     description?: string;
   }>;
@@ -37,7 +36,7 @@ export interface PlaceRecommendationResponse {
     destination: string;
     best_window: string;
     vibe: string;
-    match_score: number | null;
+    match_score: number;
     description: string;
   }>;
   day_plan: Array<{
@@ -47,7 +46,7 @@ export interface PlaceRecommendationResponse {
       slot: string;
       place_name: string;
       recommended_window: string;
-      match_score: number | null;
+      match_score: number;
     }>;
   }>;
 }

@@ -10,7 +10,7 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 from .db import get_db
-from .models import User, UserSession
+from .models import DELETED_ROLE, User, UserSession
 
 SECRET = os.getenv("APP_SECRET", "local-development-secret-change-before-deploy")
 SESSION_SECONDS = 8 * 60 * 60
@@ -97,7 +97,7 @@ def resolve_session(db: Session, token: str) -> tuple[User, UserSession]:
     if not session or session.expires_at.replace(tzinfo=session.expires_at.tzinfo or UTC) <= now:
         raise expired
     user = db.get(User, user_id)
-    if (not user or user.role == "suspended"
+    if (not user or user.role in ("suspended", DELETED_ROLE)
             or (os.getenv("APP_ENV") == "production" and user.email.endswith(DEMO_DOMAIN))):
         raise expired
     return user, session

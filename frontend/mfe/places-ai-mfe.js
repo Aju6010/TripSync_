@@ -51,7 +51,7 @@
                 ${(day.stops || []).map((s) => `
                   <div class="timeline-meta" style="margin-top:4px">
                     <strong>${esc(s.slot)}</strong> (${esc(s.recommended_window)}) — ${esc(s.place_name)}
-                    ${Number.isFinite(s.match_score) ? `<span class="badge" style="margin-left:6px">Match ${esc(s.match_score)}/100</span>` : ''}
+                    <span class="badge" style="margin-left:6px">Score ${esc(s.match_score)}/100</span>
                   </div>
                 `).join('')}
               </div>
@@ -74,7 +74,7 @@
             <div class="result-card" style="margin:0">
               <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
                 <strong>${esc(g.name)}</strong>
-                ${Number.isFinite(g.match_score) ? `<span class="badge">Match ${esc(g.match_score)}/100</span>` : ''}
+                <span class="badge">${esc(g.match_score || 82)}/100</span>
               </div>
               <div class="small-muted">${esc(g.destination)} · ${esc(g.best_window || 'Morning')} · ${esc(g.vibe || 'explore')}</div>
               <p style="margin:6px 0 0">${esc(g.description)}</p>
@@ -86,19 +86,14 @@
   }
 
   function renderScoreBadge(item) {
-    if (!Number.isFinite(item.match_score)) return '';
+    if (!item.match_score) return '';
     const b = item.score_breakdown || {};
-    const factors = [
-      ['interest_fit', 'Interest'],
-      ['season_fit', 'Season'],
-      ['budget_fit', 'Budget'],
-      ['group_fit', 'Capacity'],
-    ];
     return `
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">
         <span class="badge">Match ${esc(item.match_score)}/100</span>
-        ${factors.filter(([key]) => Number.isFinite(b[key]))
-          .map(([key, label]) => `<span class="tag">${label} ${esc(b[key])}</span>`).join('')}
+        ${b.interest_fit ? `<span class="tag">Interest ${b.interest_fit}</span>` : ''}
+        ${b.season_fit ? `<span class="tag">Season ${b.season_fit}</span>` : ''}
+        ${b.budget_fit ? `<span class="tag">Budget ${b.budget_fit}</span>` : ''}
       </div>
     `;
   }

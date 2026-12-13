@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import time
@@ -18,7 +17,6 @@ from .events import EventStreamer, event_streamer as default_events
 from .models import Attraction, Destination, utcnow
 from .nosql import NoSQLStore, nosql_store as default_nosql
 from .observability import ObservabilityStore, observability_store as default_obs, start_span
-from .place_model import MODEL_NAME, place_relevance
 from .recommendations import (
     destination_key,
     generate_grounded_explanation,
@@ -34,14 +32,6 @@ DEFAULT_INTEREST_TERMS = {
     "coffee", "water", "waterfalls", "family", "accessible", "markets",
     "photography", "backwaters", "hills", "forts", "quiet", "scenic",
 }
-MONTHS = ("January", "February", "March", "April", "May", "June",
-          "July", "August", "September", "October", "November", "December")
-CANDIDATE_GROUPS = ("properties", "attractions", "destinations", "curated_places")
-
-
-def _score_order(item: dict[str, Any]) -> tuple:
-    score = item.get("match_score")
-    return (score is None, -(score or 0), item["name"].casefold(), item["recommendation_id"])
 
 
 def _plain_model_text(value: object, limit: int) -> str:
@@ -89,33 +79,27 @@ class IntentParserAgent:
     role = "Constraint & Intent Extraction"
 
     def run(self, query: str, payload: dict[str, Any], known_places: list[Destination]) -> dict[str, Any]:
-        destination = str(payload.get("destination") or "").strip()[:120]
-        if not destination:
-            for place in sorted(known_places, key=lambda item: len(item.name), reverse=True):
-                aliases = {place.name, place.slug.replace("-", " ")}
-                if any(re.search(rf"\b{re.escape(alias)}\b", query, re.I) for alias in aliases):
-                    destination = place.name
-                    break
+        destination = next(
+            (p.name for p in sorted(known_places, key=lambda x: len(x.name), reverse=True) if p.name.casefold() in query.casefold()),
+            "",
+        )
+        if not destination and payload.get("destination"):
+            destination = str(payload["destination"]).strip()[:120]
         if not destination:
             match = re.search(
-                r"\b(?i:in|around|near)\s+([A-Z][A-Za-z-]+(?:\s+[A-Z][A-Za-z-]+){0,3})(?=\s|[,.!?;]|$)",
+                r"\b(?:in|around|near|at|to)\s+(.+?)(?=\s+(?:for|under|below|with|during|in|on|from|near|around|that|and)\b|[,.!?;]|$)",
                 query,
+                re.I,
             )
-            if match and match.group(1) not in MONTHS:
-                destination = match.group(1)[:120]
+            if match:
+                destination = re.sub(r"^(?:the|a|an)\s+", "", match.group(1).strip(" \t\r\n'\".-"), flags=re.I)[:120]
 
         people_match = re.search(r"(\d{1,3})\s*(?:people|guests|travellers|travelers|of us|friends)", query, re.I)
         people = int(people_match.group(1)) if people_match else int(payload.get("group_size") or 2)
         people = max(1, min(100, people))
 
         pool = bool(re.search(r"private[ -]pool", query, re.I)) or bool(payload.get("private_pool"))
-        budget_person = re.search(r"₹\s*([\d,]+)\s*(?:per person|each|pp)\b", query, re.I)
-        stays = pool or payload.get("max_nightly") is not None or bool(
-            re.search(r"\b(?:stays?|hotels?|villas?|resorts?|homestays?|lodging|accommodation|hostels?)\b", query, re.I)
-        )
-        budget_match = re.search(r"(?:under|below|max(?:imum)?|budget(?: of)?)\s*(?:₹|rs\.?\s*)?([\d,]+)\b", query, re.I)
-        if budget_match and budget_person and budget_match.span(1) == budget_person.span(1):
-            budget_match = None
+        budget_match = re.search(r"(?:under|below|max(?:imum)?|budget(?: of)?)\s*(?:₹|rs\.?\s*)?([\d,]+)", query, re.I)
         max_price = (
             float(budget_match.group(1).replace(",", ""))
             if budget_match
@@ -130,13 +114,13 @@ class IntentParserAgent:
         days_match = re.search(r"(\d+)\s*[- ]?day", query, re.I)
         days = int(days_match.group(1)) if days_match else int(payload.get("days") or 3)
         days = max(1, min(14, days))
+        budget_person = re.search(r"₹\s*([\d,]+)\s*(?:per person|each|pp)", query, re.I)
 
         interest_terms = set(DEFAULT_INTEREST_TERMS)
         interest_terms |= {str(tag).casefold() for place in known_places for tag in (place.tags or [])}
         requested = {tag for tag in interest_terms if re.search(rf"\b{re.escape(tag)}\b", query, re.I)}
         if isinstance(payload.get("interests"), list):
-            requested |= {value.strip().casefold()[:64] for value in payload["interests"][:20]
-                          if isinstance(value, str) and value.strip()}
+            requested |= {str(x).strip().casefold() for x in payload["interests"] if str(x).strip()}
 
         return {
             "destination": destination or None,
@@ -147,7 +131,6 @@ class IntentParserAgent:
             "month": month,
             "days": days,
             "interests": sorted(requested),
-            "focus": "stays" if stays else "places",
             "mode": "destination-known" if destination else "destination-unknown",
         }
 
@@ -196,8 +179,7 @@ class PlaceDiscoveryAgent:
         hidden_gem_cards: list[dict[str, Any]] = []
         for p in place_candidates[:8]:
             estimate = budget_calc_fn(p.name, days, max(1, people), month)
-            knowledge = (self.nosql.find_one("place_knowledge", {"destination_slug": p.slug})
-                         or self.nosql.find_one("place_knowledge", {"name": p.name}) or {})
+            knowledge = self.nosql.find_one("place_knowledge", {"destination_slug": p.slug}) or {}
             tags = sorted({str(tag) for tag in (p.tags or []) if str(tag).casefold() in requested_interests})
             reasons = [
                 f"{p.category} destination",
@@ -241,8 +223,6 @@ class PlaceDiscoveryAgent:
                         "best_window": gem.get("best_window", "Morning"),
                         "vibe": gem.get("vibe", "explore"),
                         "description": gem.get("note", ""),
-                        "peak_months": knowledge.get("peak_months", []),
-                        "monsoon_months": knowledge.get("monsoon_months", []),
                         "match_reasons": [
                             f"Curated place in {p.name} ({gem.get('vibe', 'explore')})",
                             f"Recommended window: {gem.get('best_window', 'Morning')}",
@@ -252,14 +232,14 @@ class PlaceDiscoveryAgent:
                     }
                 )
 
-        properties_found = rank_properties_fn(db, destination, people, max_price, pool) if destination or requirements.get("focus") == "stays" else []
+        properties_found = rank_properties_fn(db, destination, people, max_price, pool) if destination else []
         property_cards = [
             {
                 **p,
                 "recommendation_type": "property",
                 "recommendation_id": f"property:{p['id']}",
                 "match_reasons": [
-                    "Published partner listing" + (" in the requested destination" if destination else ""),
+                    "Published partner listing in the requested destination",
                     f"Capacity for {people} traveller(s)",
                     *(["Private pool is listed on this partner record"] if pool else []),
                     *([f"Listed starting rate at or below ₹{max_price:,.0f}"] if max_price is not None else []),
@@ -329,105 +309,83 @@ class PlaceDiscoveryAgent:
 
 
 class GroupFitScoringAgent:
-    """Agent 3: Ranks eligible catalogue candidates with semantic and evidenced criteria."""
+    """Agent 3: Computes transparent multi-criteria match scores for every discovered place."""
 
     name = "GroupFitScoringAgent"
-    role = "Semantic Relevance, Season, Budget & Capacity"
-    _weights = {"interest_fit": 70, "season_fit": 12, "budget_fit": 12, "group_fit": 6}
+    role = "Group Fit, Seasonality & Budget Scoring"
 
-    @staticmethod
-    def _catalogue_text(item: dict[str, Any]) -> str:
-        fields = ("name", "description", "kinds", "vibe", "category", "property_type",
-                  "tags", "vibe_profiles", "amenities")
-        return ". ".join(
-            ", ".join(map(str, value)) if isinstance(value, list) else str(value)
-            for field in fields if (value := item.get(field))
-        )[:1400]
+    def run(self, requirements: dict[str, Any], discovery: dict[str, Any]) -> dict[str, Any]:
+        interests = set(requirements["interests"])
+        month = requirements["month"]
+        budget_pp = requirements.get("budget_per_person_inr")
+        people = requirements["group_size"]
 
-    @staticmethod
-    def _positive_budget(value) -> float | None:
-        try:
-            amount = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return amount if math.isfinite(amount) and amount > 0 else None
+        def score_item(item: dict[str, Any]) -> dict[str, Any]:
+            kind = item["recommendation_type"]
+            text_blob = " ".join(
+                [
+                    str(item.get("name", "")),
+                    str(item.get("description", "")),
+                    str(item.get("kinds", "")),
+                    str(item.get("vibe", "")),
+                    " ".join(str(t) for t in (item.get("tags") or [])),
+                    " ".join(str(v) for v in (item.get("vibe_profiles") or [])),
+                ]
+            ).casefold()
+            interest_hits = sum(1 for tag in interests if tag in text_blob)
+            interest_score = min(35, 18 + interest_hits * 8) if interests else 24
 
-    def _score_candidate(
-        self, item: dict[str, Any], text: str, relevance: float | None, requirements: dict[str, Any],
-        interest_terms: list[str], lexical_terms: set[str],
-    ) -> dict[str, Any]:
-        words = set(re.findall(r"\w+", text.casefold()))
-        matches = [term for term in interest_terms if (tokens := set(re.findall(r"\w+", term))) and tokens <= words]
-        lexical_fit = len(words & lexical_terms) / len(lexical_terms) if lexical_terms else None
-        interest_fit = relevance
-        if relevance is not None and interest_terms:
-            interest_fit = .85 * relevance + .15 * len(matches) / len(interest_terms)
-        elif relevance is None:
-            interest_fit = len(matches) / len(interest_terms) if interest_terms else lexical_fit
+            season_score = 22
+            season_note = "Season flexible"
+            peak = [m.casefold() for m in (item.get("peak_months") or [])]
+            monsoon = [m.casefold() for m in (item.get("monsoon_months") or [])]
+            if month != "Flexible":
+                m_low = month.casefold()
+                if m_low in peak:
+                    season_score = 25
+                    season_note = f"{month} is peak weather window"
+                elif m_low in monsoon:
+                    season_score = 12
+                    season_note = f"{month} falls in monsoon; verify road & outdoor access"
 
-        month = (requirements.get("month") or "Flexible").casefold()
-        season_fit = None
-        season_note = ""
-        if month in {m.casefold() for m in item.get("peak_months", [])}:
-            season_fit = 1.0
-            season_note = f"{month.capitalize()} is within the area's listed peak season."
-        elif month in {m.casefold() for m in item.get("monsoon_months", [])}:
-            season_fit = .35
-            season_note = f"{month.capitalize()} is within the area's listed monsoon period; check local conditions."
+            budget_score = 20
+            est = item.get("estimate")
+            if budget_pp and est:
+                likely = est["per_person"]["likely"]
+                budget_score = 25 if likely <= budget_pp else (15 if est["per_person"]["low"] <= budget_pp else 8)
+            elif kind == "property" and requirements.get("max_nightly_budget_inr"):
+                budget_score = 25 if float(item.get("price_from", 0)) <= requirements["max_nightly_budget_inr"] else 12
 
-        budget_fit = group_fit = None
-        budget_pp = self._positive_budget(requirements.get("budget_per_person_inr"))
-        if item["recommendation_type"] == "property":
-            cap = self._positive_budget(requirements.get("max_nightly_budget_inr"))
-            price = item.get("price_from")
-            if cap is not None and isinstance(price, (int, float)) and math.isfinite(price) and price >= 0:
-                budget_fit = max(0.0, 1 - .5 * float(price) / cap) if price <= cap else 0.0
-            capacity = item.get("capacity")
-            if isinstance(capacity, int):
-                group_fit = float(capacity >= requirements["group_size"])
-        elif budget_pp and item.get("estimate"):
-            likely = self._positive_budget(item["estimate"]["per_person"]["likely"])
-            if likely:
-                budget_fit = min(1.0, budget_pp / likely)
+            group_score = 15
+            if kind == "property" and int(item.get("capacity", 0)) >= people:
+                group_score = 15 + (3 if item.get("verified") else 0)
+            elif kind == "destination":
+                group_score = 15
 
-        fits = {"interest_fit": interest_fit, "season_fit": season_fit, "budget_fit": budget_fit, "group_fit": group_fit}
-        weighted = [(fit, self._weights[key]) for key, fit in fits.items() if fit is not None]
-        score = round(100 * sum(fit * weight for fit, weight in weighted) / sum(weight for _, weight in weighted)) if weighted else None
+            total = min(99, max(40, interest_score + season_score + budget_score + group_score))
+            return {
+                **item,
+                "match_score": total,
+                "season_advisory": season_note,
+                "score_breakdown": {
+                    "interest_fit": interest_score,
+                    "season_fit": season_score,
+                    "budget_fit": budget_score,
+                    "group_fit": group_score,
+                },
+            }
+
+        scored_props = sorted([score_item(x) for x in discovery["properties"]], key=lambda x: (-x["match_score"], float(x.get("price_from", 0))))
+        scored_attr = sorted([score_item(x) for x in discovery["attractions"]], key=lambda x: -x["match_score"])
+        scored_dest = sorted([score_item(x) for x in discovery["destinations"]], key=lambda x: -x["match_score"])
+        scored_gems = sorted([score_item(x) for x in discovery["curated_places"]], key=lambda x: -x["match_score"])
+
         return {
-            **item,
-            "match_score": score,
-            "season_advisory": season_note,
-            "score_breakdown": {key: round(fit * 100) for key, fit in fits.items() if fit is not None},
-            "match_reasons": [*(item.get("match_reasons") or []),
-                              *(["Catalogue mentions " + ", ".join(matches)] if matches else [])],
+            "properties": scored_props,
+            "attractions": scored_attr,
+            "destinations": scored_dest,
+            "curated_places": scored_gems,
         }
-
-    def run(self, requirements: dict[str, Any], discovery: dict[str, Any], query: str = "") -> dict[str, Any]:
-        candidates = [item for group in CANDIDATE_GROUPS for item in discovery[group]]
-        documents = [self._catalogue_text(item) for item in candidates]
-        interest_terms = requirements.get("interests") or []
-        intent = " ".join([query, " ".join(interest_terms)]).strip()
-        similarities = place_relevance(intent, documents)
-        if similarities is not None and (len(similarities) != len(candidates) or not all(
-            math.isfinite(value) and 0 <= value <= 1 for value in similarities
-        )):
-            similarities = None
-        lexical_terms = set(re.findall(r"\b[a-z]{3,}\b", query.casefold())) - {
-            "suggest", "recommend", "find", "best", "some", "places", "place", "trip", "travel", "for", "with",
-            "want", "like", "and", "the", "our", "looking", "around", "what", "where", "can", "that", "are",
-        }
-        scored = {group: [] for group in CANDIDATE_GROUPS}
-        group_names = {"property": "properties", "attraction": "attractions",
-                       "destination": "destinations", "curated_place": "curated_places"}
-        for index, (item, text) in enumerate(zip(candidates, documents, strict=True)):
-            result = self._score_candidate(
-                item, text, similarities[index] if similarities is not None else None, requirements, interest_terms, lexical_terms,
-            )
-            scored[group_names[item["recommendation_type"]]].append(result)
-        for group in CANDIDATE_GROUPS:
-            scored[group].sort(key=_score_order)
-        return {**scored, "scoring_model": MODEL_NAME if similarities is not None else None,
-                "scoring_provider": f"{MODEL_NAME} · local semantic model" if similarities is not None else "Catalogue rules"}
 
 
 class ItineraryPlannerAgent:
@@ -443,21 +401,14 @@ class ItineraryPlannerAgent:
         planner_fn: Callable[[dict, list[dict]], dict | None] | None = None,
     ) -> list[dict[str, Any]]:
         days = min(5, max(1, int(requirements.get("days") or 3)))
-        places = sorted(scored["attractions"] + scored["curated_places"] + scored["destinations"], key=_score_order)
-        preferred = requirements.get("destination") or ""
-        if not preferred and places:
-            preferred = places[0].get("destination") or places[0]["name"]
-        places_pool = [
-            item for item in places if not item.get("destination") or item["destination"].casefold() == preferred.casefold()
-        ]
-        points_of_interest = [item for item in places_pool if item.get("recommendation_type") != "destination"]
-        places_pool = points_of_interest or [item for item in places_pool if item["name"].casefold() == preferred.casefold()]
+        places_pool = scored["attractions"] + scored["curated_places"]
+        if not places_pool:
+            places_pool = scored["destinations"]
         if not places_pool:
             return []
 
-        top_stay = next((item["name"] for item in scored["properties"]
-                         if item.get("destination", "").casefold() == preferred.casefold()), "Stay to be confirmed")
-        by_id = {item["recommendation_id"]: item for item in places_pool[:30]}
+        top_stay = scored["properties"][0]["name"] if scored["properties"] else "Selected local stay"
+        by_id = {item["recommendation_id"]: item for item in places_pool}
         planner = planner_fn or generate_grounded_itinerary
         facts = [
             {
@@ -507,7 +458,7 @@ class ItineraryPlannerAgent:
                             "vibe": pick.get("vibe") or pick.get("category") or "sightseeing",
                             "recommended_window": pick.get("best_window")
                             or ("08:30–12:00" if slot == "Morning" else "14:30–17:30"),
-                            "match_score": pick.get("match_score"),
+                            "match_score": pick.get("match_score", 80),
                         }
                     )
                 if stops:
@@ -540,7 +491,7 @@ class ItineraryPlannerAgent:
                             "recommendation_id": pick["recommendation_id"],
                             "vibe": pick.get("vibe") or pick.get("category") or "sightseeing",
                             "recommended_window": pick.get("best_window") or ("08:30–12:00" if slot == "Morning" else "14:30–17:30"),
-                            "match_score": pick.get("match_score"),
+                            "match_score": pick.get("match_score", 80),
                         }
                     )
             if not activities:
@@ -551,7 +502,7 @@ class ItineraryPlannerAgent:
                     "base_stay": top_stay,
                     "stops": activities,
                     "pacing_note": "Balanced morning exploration with unhurried afternoon transit.",
-                    "planner": scored.get("scoring_model") or "Local rules",
+                    "planner": "Local rules",
                 }
             )
         return plan
@@ -570,15 +521,8 @@ class GroundedCriticAgent:
         discovery: dict[str, Any],
         grounded_explainer: Callable[[dict, list[dict]], dict | None] | None = None,
     ) -> dict[str, Any]:
-        stays_requested = requirements.get("focus") == "stays"
-        visits = scored["attractions"] + scored["curated_places"]
-        if stays_requested:
-            options = scored["properties"]
-        elif requirements.get("destination") and visits:
-            options = visits
-        else:
-            options = visits + scored["destinations"]
-        candidate_cards = sorted(options, key=_score_order)
+        # Keep the primary candidate ordering compatible: properties + attractions + destinations
+        candidate_cards = scored["properties"] + scored["attractions"] + scored["destinations"]
         facts = [
             {
                 "id": item["recommendation_id"],
@@ -600,10 +544,12 @@ class GroundedCriticAgent:
 
         destination = requirements["destination"] or ""
         requested_interests = requirements["interests"]
+        pool = requirements["private_pool_required"]
         catalogue_status = discovery["catalogue_status"]
 
         if model_result:
-            by_id = {item["recommendation_id"]: item for item in candidate_cards[:20]}
+            by_id = {item["recommendation_id"]: item for item in candidate_cards}
+            ordered: list[dict[str, Any]] = []
             seen: set[str] = set()
             for suggestion in model_result["recommendations"]:
                 if not isinstance(suggestion, dict):
@@ -613,26 +559,20 @@ class GroundedCriticAgent:
                     continue
                 reason = _plain_model_text(suggestion.get("reason"), 700)
                 caveat = _plain_model_text(suggestion.get("caveat"), 500)
-                item["match_reasons"] = [*(item.get("match_reasons") or []),
-                                         *(text for text in (reason, caveat) if text)]
+                item["match_reasons"] = [text for text in (reason, caveat) if text]
+                ordered.append(item)
                 seen.add(item["recommendation_id"])
-            explanation = _plain_model_text(model_result["summary"], 2000) or "See the ranked catalogue matches for your request."
+            candidate_cards = ordered + [item for item in candidate_cards if item["recommendation_id"] not in seen]
+            explanation = _plain_model_text(model_result["summary"], 2000) or "The model returned no summary; showing catalogue matches and local ranking instead."
             engine_label = model_result.get("engine", "LLM")
             provider = f"{engine_label} · {model_result['model']} · grounded in catalogue records"
             used_llm = True
         else:
-            if stays_requested:
-                explanation = (
-                    f"I applied your stay filters{' in ' + destination if destination else ''}, then ranked eligible listings. "
-                    if candidate_cards else "No listing in the current catalogue met your stay filters. I did not relax them. "
-                )
-            else:
-                explanation = (
-                    f"I ranked recorded places{' in ' + destination if destination else ''} for your prompt. "
-                    if candidate_cards else "No matching places were found in the available catalogue. "
-                )
-            if candidate_cards:
-                explanation += "Top suggestions: " + ", ".join(card["name"] for card in candidate_cards[:3]) + ". "
+            explanation = (
+                f"I matched {destination} and applied your stated capacity, nightly budget and pool requirements as hard filters. "
+                if destination
+                else "I ranked the local destination catalogue by your stated interests and trip details. "
+            )
             if requested_interests:
                 explanation += f"The strongest requested interest tags are {', '.join(requested_interests)}. "
             if scored["attractions"]:
@@ -641,18 +581,18 @@ class GroundedCriticAgent:
                 explanation += "Live attraction lookup is not configured, so I am not claiming live nearby-place results. "
             if scored["curated_places"]:
                 explanation += f"The discovery agent also surfaced {len(scored['curated_places'])} curated local places from NoSQL place intelligence. "
+            if pool and not scored["properties"]:
+                explanation += "No partner listing meets every requested stay constraint in the current catalogue; I did not relax the pool or budget filter. "
             explanation += "Confirm prices, opening hours, routes and availability with providers before travelling."
-            provider = scored["scoring_provider"] if scored["scoring_model"] else "Deterministic local ranking"
+            provider = "Deterministic local ranking"
             used_llm = False
 
         if catalogue_status == "temporarily_unavailable":
             explanation += " The live place catalogue is unavailable right now; any attraction cards shown are cached records."
 
         limitations: list[str] = []
-        if not scored["scoring_model"]:
-            limitations.append("Local semantic model not used for this request; scores use available catalogue attributes.")
         if not llm_is_configured():
-            limitations.append("No hosted LLM is configured for open-ended travel advice.")
+            limitations.append("No LLM provider is configured; TripSync answers from local rules and saved catalogue data.")
         if not os.getenv("OPENTRIPMAP_API_KEY"):
             limitations.append("OPENTRIPMAP_API_KEY is not configured; only cached attraction records can be used.")
         limitations.extend(
@@ -735,14 +675,14 @@ class PlaceRecommendationOrchestrator:
 
             t2 = time.perf_counter()
             with start_span("agent.group_fit_scoring"):
-                scored = self.scoring_agent.run(requirements, discovery, query)
+                scored = self.scoring_agent.run(requirements, discovery)
             traces.append(
                 {
                     "agent": self.scoring_agent.name,
                     "role": self.scoring_agent.role,
                     "status": "completed",
                     "duration_ms": round((time.perf_counter() - t2) * 1000, 2),
-                    "summary": f"Ranked candidates with {scored['scoring_provider']} and available trip criteria",
+                    "summary": "Scored candidates across interest, season, budget & group fit",
                 }
             )
 
@@ -778,6 +718,11 @@ class PlaceRecommendationOrchestrator:
         self.obs.record_agent_run(used_llm=critic["used_llm"])
 
         candidate_cards = critic["recommendations"]
+        by_kind = {
+            kind: [item for item in candidate_cards if item["recommendation_type"] == kind]
+            for kind in ("property", "attraction", "destination")
+        }
+
         run_doc = {
             "run_id": run_id,
             "user_id": user_id,
@@ -785,15 +730,13 @@ class PlaceRecommendationOrchestrator:
             "requirements": requirements,
             "agent_traces": traces,
             "top_recommendations": [
-                {"id": c["recommendation_id"], "name": c["name"], "score": c.get("match_score")}
+                {"id": c["recommendation_id"], "name": c["name"], "score": c.get("match_score", 0)}
                 for c in candidate_cards[:6]
             ],
             "curated_places": scored["curated_places"][:8],
             "day_plan": day_plan,
             "itinerary_provider": day_plan[0].get("planner", "Local rules") if day_plan else "No place records",
             "provider": critic["provider"],
-            "scoring_provider": scored["scoring_provider"],
-            "scoring_model": scored["scoring_model"],
             "created_at": utcnow().isoformat(),
         }
         self.nosql.insert_one("agent_runs", run_doc)
@@ -820,17 +763,15 @@ class PlaceRecommendationOrchestrator:
             "tool_calls": discovery["tool_calls"],
             "agent_pipeline": [t["agent"] for t in traces],
             "agent_traces": traces,
-            "properties": scored["properties"],
-            "attractions": scored["attractions"],
-            "destinations": scored["destinations"],
+            "properties": by_kind["property"],
+            "attractions": by_kind["attraction"],
+            "destinations": by_kind["destination"],
             "curated_places": scored["curated_places"][:9],
             "day_plan": day_plan,
             "itinerary_provider": day_plan[0].get("planner", "Local rules") if day_plan else "No place records",
             "recommendations": candidate_cards,
             "explanation": critic["explanation"],
             "provider": critic["provider"],
-            "scoring_provider": scored["scoring_provider"],
-            "scoring_model": scored["scoring_model"],
             "llm_configured": llm_is_configured(),
             "catalogue_provider": "OpenTripMap" if discovery["catalogue_status"] in ("live", "cached", "temporarily_unavailable") else None,
             "catalogue_status": discovery["catalogue_status"],

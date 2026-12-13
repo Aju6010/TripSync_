@@ -37,9 +37,6 @@ def get_db():
 def run_additive_migrations():
     """Small additive SQLite/Postgres migration used by the local starter deployment."""
     inspector = inspect(engine)
-    if "outbox_events" in inspector.get_table_names():
-        with engine.begin() as connection:
-            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_outbox_events_status_id ON outbox_events (status, id)"))
     if "expenses" in inspector.get_table_names():
         columns = {column["name"] for column in inspector.get_columns("expenses")}
         with engine.begin() as connection:

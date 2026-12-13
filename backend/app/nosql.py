@@ -38,12 +38,18 @@ class NoSQLStore:
                     pass
             self._collections = {"agent_runs": [], "place_knowledge": [], "cdc_archive": []}
 
-    def _save_local(self) -> None:
+    def _save_local(self, *, strict: bool = False) -> None:
         try:
             self._file_path.parent.mkdir(parents=True, exist_ok=True)
-            self._file_path.write_text(json.dumps(self._collections, default=str, indent=2), encoding="utf-8")
+            staged = self._file_path.with_name(f"{self._file_path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                staged.write_text(json.dumps(self._collections, default=str, indent=2), encoding="utf-8")
+                staged.replace(self._file_path)
+            finally:
+                staged.unlink(missing_ok=True)
         except Exception:
-            pass
+            if strict:
+                raise
 
     def _get_mongo(self):
         if self._mongo_checked:
@@ -140,6 +146,28 @@ class NoSQLStore:
     def find_one(self, collection: str, filters: dict[str, Any]) -> dict[str, Any] | None:
         results = self.find(collection, filters=filters, limit=1)
         return results[0] if results else None
+
+    def delete_matching(self, collection: str, filters: dict[str, Any]) -> None:
+        """Remove matching records from both stores, including local fallback data."""
+        if not filters:
+            raise ValueError("Document deletion requires a filter.")
+        with self._lock:
+            if self._mongo_url and self._mongo_db is None:
+                self._mongo_checked = False
+            mongo = self._get_mongo()
+            if self._mongo_url and mongo is None:
+                raise RuntimeError("Configured document store is unavailable.")
+            if mongo is not None:
+                mongo[collection].delete_many(filters)
+            original = self._collections.get(collection, [])
+            remaining = [doc for doc in original if not all(doc.get(k) == v for k, v in filters.items())]
+            if len(original) != len(remaining):
+                self._collections[collection] = remaining
+                try:
+                    self._save_local(strict=True)
+                except Exception:
+                    self._collections[collection] = original
+                    raise
 
     def clear_collection(self, collection: str) -> None:
         with self._lock:

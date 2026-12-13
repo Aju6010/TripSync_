@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 from sqlalchemy.orm import Session
 
-from .models import ItineraryItem, Notification, PushDevice, Reminder, ReminderPush, Trip, TripMember, User, UserSession, participating, utcnow
+from .models import DELETED_ROLE, ItineraryItem, Notification, PushDevice, Reminder, ReminderPush, Trip, TripMember, User, UserSession, participating, utcnow
 
 logger = logging.getLogger("tripsync.reminders")
 
@@ -20,7 +20,7 @@ def push_enabled() -> bool:
 
 def can_receive(db: Session, trip: Trip | None, user_id: int) -> bool:
     user = db.get(User, user_id)
-    if not trip or trip.status in ("dropped", "completed") or not user or user.role == "suspended":
+    if not trip or trip.status in ("dropped", "completed") or not user or user.role in ("suspended", DELETED_ROLE):
         return False
     if trip.owner_id == user_id:
         return True
@@ -48,7 +48,7 @@ def deliver_due(db: Session, user_id: int | None = None) -> int:
         db.add(Notification(
             user_id=row.user_id, kind="trip_reminder", title=f"Trip reminder: {item.title}"[:180],
             body=f"Your group reminder for {trip.name} is due. Check the shared plan and confirm booking details with the provider.",
-            link="/trips",
+            link=f"/trips/{trip.id}/itinerary#itinerary-item-{item.id}",
         ))
         if push_enabled():
             devices = db.query(PushDevice).filter_by(user_id=row.user_id).all()

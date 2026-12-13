@@ -9,8 +9,8 @@
     try {
       const rows = await global.TripSyncOffline.list();
       list.innerHTML = rows.length
-        ? rows.map(row => `<article class="result-card"><strong>Encrypted file · ID ${esc(row.id)}</strong><div class="small-muted">Saved ${esc(new Date(row.saved_at).toLocaleString())}</div><div class="utility-actions"><button class="button small" data-offline-open="${esc(row.id)}">Unlock &amp; download</button><button class="button danger-soft small" data-offline-remove="${esc(row.id)}">Forget this copy</button></div></article>`).join('')
-        : '<div class="empty-state"><div><h3>No offline copies yet</h3><p>While online, open Documents in TripSync and choose “Save encrypted offline” for a file.</p></div></div>';
+        ? rows.map(row => `<article class="result-card"><strong>Encrypted file · ID ${esc(row.id)}</strong><div class="small-muted">Saved ${esc(new Date(row.saved_at).toLocaleString())}</div><div style="display:flex;gap:8px;margin-top:10px"><button class="button small" data-offline-open="${esc(row.id)}">Unlock & download</button><button class="button danger-soft tiny" data-offline-remove="${esc(row.id)}">Forget this copy</button></div></article>`).join('')
+        : '<p class="small-muted">No offline copies on this device yet. While online, open Documents in TripSync and choose “Save encrypted offline” for a file.</p>';
     } catch {
       list.innerHTML = '<p class="small-muted">This browser could not open its local encrypted vault.</p>';
     }

@@ -4,10 +4,6 @@
 
 TripSync is a responsive collaborative travel-planning web application with a FastAPI BFF and persistent relational data. This workspace was empty when implementation began, so this is a new local-first build.
 
-## Scalable deployment path
-
-This future-development copy keeps one FastAPI codebase and a separately scaled Kafka outbox worker. Deploy with PostgreSQL for transactions, Redis for the shared cache, and optional MongoDB for document collections. Clients receive member-authorized live refresh hints and read fresh itinerary and expense data from the API. See [the scalability guide](docs/scalability.md) for running the integration stack, scaling safely, monitoring and rollback.
-
 ## Run locally
 
 Requires Python 3.12+ and pip. The current environment also runs it on Python 3.13.
@@ -20,26 +16,22 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-access
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The API reference is at `/docs`; `/health` checks the API and database; `/metrics` exposes basic local request counters.
 
-### Enable model-ranked suggestions
-
-From the project root, run `python scripts/setup_place_model.py` once after installing `backend/requirements.txt`. It verifies and saves the pinned [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) model under `backend/data/place-model`. No API key is required. Start or restart the API, open **AI Place Agents & Concierge**, and try “Recommend places for a coffee tasting and plantation walk in Coorg.” The results identify whether MiniLM or catalogue rules ranked them.
-
-MiniLM compares the prompt with descriptions and other published place facts on the server. Eligibility filters for stays are applied before ranking, and the scores are fit indicators rather than ratings or availability. An optional configured LLM can explain or arrange the catalogue matches; it does not assign the displayed scores. For Docker Compose, run the same setup command on the host before starting the stack. Other deployments can provision the same verified files at `PLACE_MODEL_DIR`. Set `PLACE_MODEL_ENABLED=false` to use catalogue rules only.
+The full TripSync product and architecture presentation is [TripSync_Project_Presentation.pptx](docs/TripSync_Project_Presentation.pptx) (19 slides with presenter notes). Regenerate it with `python scripts/generate_ppt.py`.
 
 The public landing page takes visual inspiration from the [Triped Dribbble shot](https://dribbble.com/shots/20969759-Travel-Agency-website-landing-page). The Munnar postcard uses [Midhun Subhash’s CC0 photo of the tea fields](https://commons.wikimedia.org/wiki/File:Tea_Fields_Of_Munnar,_Kerala,_India.jpg), resized for the site.
 
 On first run, TripSync creates `backend/data/tripsync.db` for trip/profile data and a separate `backend/data/auth.sqlite3` for account emails and password hashes. Demo accounts (development only):
 
-| Account | Email |
-|---|---|
-| Traveller · Maya | `maya@tripsync.demo` |
-| Traveller · Rohan | `rohan@tripsync.demo` |
-| Traveller · Aisha | `aisha@tripsync.demo` |
-| Traveller · Kabir | `kabir@tripsync.demo` |
-| Property partner | `stay@tripsync.demo` |
-| Administrator | `admin@tripsync.demo` |
+| Account | Email | Password |
+|---|---|---|
+| Traveller · Maya | `maya@tripsync.demo` | `TripSync2026!` |
+| Traveller · Rohan | `rohan@tripsync.demo` | `RohanTrip2026!` |
+| Traveller · Aisha | `aisha@tripsync.demo` | `AishaTrip2026!` |
+| Traveller · Kabir | `kabir@tripsync.demo` | `KabirTrip2026!` |
+| Property partner | `stay@tripsync.demo` | `TripSync2026!` |
+| Administrator | `admin@tripsync.demo` | `TripSync2026!` |
 
-Choose **Create an account** on the sign-in page to register your own local traveller account. Profile rows stay in `tripsync.db` so trip records can reference them; password hashes live only in `auth.sqlite3`. Do not use development accounts or default secrets in a public deployment.
+The sign-in page contains only the standard email and password form; development credentials are documented here for local testing, not displayed in the app. Profile rows stay in `tripsync.db` so trip records can reference them; password hashes live only in `auth.sqlite3`. Do not use development accounts or default secrets in a public deployment.
 
 ## Security and operations
 
@@ -50,14 +42,17 @@ Choose **Create an account** on the sign-in page to register your own local trav
 ## Implemented in this workspace
 
 - Account sign-up and sign-in, signed expiring sessions, refresh and logout, profile preferences, password-reset token workflow, and Argon2id when `argon2-cffi` is installed. Password hashes live in a separate local auth database; the local fallback uses PBKDF2-HMAC-SHA256.
+- **Settings → Delete account** requires the current password and typed confirmation. It revokes all sessions and removes personal data from the active service. Shared trips, groups, and expense records are handled as described in the [security runbook](docs/security_operations.md#access-and-account-management).
 - Reusable groups, manual email invitations with expiring share links, membership roles and trip plans created from groups.
+- Accept group invitations from **Groups** or the private link to open the shared planning chat. Organisers can post an itinerary snapshot from a linked trip. Group chat membership does not grant access to a trip's private documents, expenses, or workspace.
+- Open a notification to mark it as read and jump to the related invitation, trip tab, itinerary item, review, or partner listing. Older notifications without a specific target open the related section.
 - Trip interest responses, minimum-participant confirmation, deadline extension, explicit drop reasons, lifecycle transitions, duplicate plans, invitation links, discussion, collaborative itinerary suggestions/votes, background group reminders with optional Expo push, and polls.
 - A split-decision planner that compares either place or both against the per-person trip budget and outing time, then opens a group poll containing feasible choices. It uses manually entered estimates, not live maps or provider quotes.
 - Shared expenses in INR, USD, EUR or GBP, equal/custom splits, INR-normalized balances, greedy settle-up suggestions, and manually recorded settlement proposals/acknowledgements. Use a receipt conversion rate or fetch a dated Frankfurter reference rate. The rate is saved with the expense. Reference rates exclude bank/card fees, and greedy suggestions are not guaranteed globally minimal. TripSync never initiates payment.
 - Destination discovery, moderated reviews, content reports, partner listing search/filters, enquiry-click logging, partner offer management and admin decision queues.
-- Concierge with hard stay filters, MiniLM semantic ranking when the local model is installed, and sourced explanations. With `OPENTRIPMAP_API_KEY`, it imports up to 60 nearby points of interest per destination into a 30-day local cache. An optional LLM can explain the matches and build a day-by-day sequence from known place IDs. OpenRouter, Groq-compatible APIs, local OpenAI-compatible servers, Gemini and legacy OpenAI settings are supported. If the local ranking model is unavailable, TripSync labels the catalogue-rule fallback. Partner listings and prices remain local samples, not live inventory or quotes.
+- Concierge with hard stay filters, structured group constraints, destination ranking and sourced explanations. With `OPENTRIPMAP_API_KEY`, it imports up to 60 nearby points of interest per destination into a 30-day local cache. An optional LLM recommends only discovered candidates and builds a day-by-day sequence from their IDs; the app validates every suggested stop against the catalogue and falls back to local planning if the model is unavailable. OpenRouter, Groq-compatible APIs, local OpenAI-compatible servers, Gemini and legacy OpenAI settings are supported. Without a configured provider, TripSync uses local rules and cached records. Partner listings and prices remain local samples, not live inventory or quotes.
 - Private or trip-shared PDF/image document upload/download/delete with size, MIME and signature checks, accepted-member access controls, authenticated encryption at rest, and passphrase-encrypted per-device offline copies. Optional ClamAV and private S3-compatible storage adapters are available. Each member saves their own copy; downloaded or exported copies cannot be recalled.
-- The Expo client shares the REST and GraphQL BFF and includes itinerary add/vote, group reminders, equal expense splits and balances, document uploads/downloads, and a native encrypted offline vault. It adapts between bottom tabs and a side rail, with portrait and landscape enabled. The full browser workspace remains available.
+- The Expo client shares the REST and GraphQL BFF and includes itinerary add/vote, group reminders, equal expense splits and balances, document uploads/downloads, and a native encrypted offline vault. The full browser workspace remains available.
 - Responsive traveller, partner and admin workspaces; accessible labels and focus indicators; reduced-motion styling; health endpoint and structured request logs.
 
 ## Deliberate development boundaries
@@ -67,9 +62,9 @@ This is a functional local web product; it is **not the complete commercial/mobi
 - Expo bundle export covers web, Android and iOS. Signed native installs, on-device push delivery, and a native contact picker are not verified here.
 - Independently deployable Module Federation frontends. The web client is a single static JavaScript application served by the BFF.
 - Managed PostgreSQL in the tested local run. SQLAlchemy supports a configured PostgreSQL URL; SQLite is the local default. PostGIS queries are not implemented.
-- Kafka delivery across two live API processes and a separate worker was exercised with a local Kafka broker. Managed PostgreSQL, MongoDB, Redis, production throughput and multi-region operations still need environment-specific verification. Events are app-level transactional outbox changes; this build does not capture arbitrary PostgreSQL writes through Debezium.
+- MongoDB, Redis and Kafka adapters and the SQL outbox are present; deployment against those services, Debezium capture, and resilient multi-region operations are not verified in this workspace.
 - Live weather, routing/geocoding, external property inventory, date availability, booking, email/SMS/WhatsApp delivery, and payments are not connected. OpenTripMap and LLM providers are optional integrations. Database filters remain the source of truth.
-- No production account deletion/retention workflow, MFA, real email delivery, or independent security review. Use synthetic documents for demos.
+- No automated purge of backups or retained object versions, MFA, real email delivery, or independent security review. Use synthetic documents for demos.
 - A production security review, accessibility audit, autoscaling or load-test baseline.
 
 The catalogue and budget engine are labelled as development samples. Property prices are starting references only; they are not date-specific quotes or availability. Cancelling a TripSync plan never cancels an independent booking.
@@ -104,4 +99,5 @@ Copy `.env.example` to `.env` in the project root and change `APP_SECRET` before
 OpenTripMap documents its worldwide points-of-interest catalogue and API [here](https://dev.opentripmap.org/product); access and stored data are governed by [its provider terms](https://dev.opentripmap.org/legal/short-offer). OpenStreetMap-derived data requires attribution and follows the [ODbL](https://www.openstreetmap.org/copyright). OpenRouter documents its OpenAI-compatible API and free model router [here](https://openrouter.ai/developers) and [here](https://learn.openrouter.ai/courses/first-request/make-a-request). Its free models have availability and rate limits; check its [current free model list](https://openrouter.ai/collections/free-models). Groq documents its OpenAI-compatible endpoint [here](https://console.groq.com/docs/openai).
 
 `docker-compose.yml` is a proposed local infrastructure stack. It has not been run here because Docker is unavailable in the execution environment.
+
 
