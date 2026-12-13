@@ -42,7 +42,7 @@
     "@types/react": "~18.3.12",
     "metro": "0.81.5",
     "metro-config": "0.81.5",
-    "metro-resolver": "0.81.5",
+    "metro-resolver": "0.88.2",
     "typescript": "~5.9.3"
   }
 }
