@@ -38,7 +38,7 @@
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",
-    "@types/node": "^22.20.8",
+    "@types/node": "^26.6.11",
     "@types/react": "~18.3.12",
     "metro": "0.81.5",
     "metro-config": "0.81.5",
